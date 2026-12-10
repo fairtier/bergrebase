@@ -1,6 +1,6 @@
 # Migration recipes
 
-Operational recipes for the four scenarios `bergrebase` users hit in
+Operational recipes for the five scenarios `bergrebase` users hit in
 practice. Pick by what you're trying to do:
 
 | You want to...                                               | Recipe                                                  | bergrebase needed? |
@@ -9,6 +9,7 @@ practice. Pick by what you're trying to do:
 | Switch catalogs (Lakekeeper ↔ Polaris) with data staying put | [§2](#2-catalog-swap-same-bucket--no-bergrebase-needed) | **no**             |
 | Switch catalogs *and* move bytes                             | [§3](#3-catalog-swap--new-bucket)                       | yes                |
 | Make a separate copy of a catalog (DR, staging, rehearsal)   | [§4](#4-disaster-recovery--staging-clone)               | yes                |
+| Move a whole Lakekeeper warehouse to another storage provider | [§5](#5-new-storage-provider)                          | yes, unless the bucket name stays |
 
 These are runbooks. For *why* the steps work see
 [`design.md`](./design.md); for the engine's known limits see
@@ -16,7 +17,7 @@ These are runbooks. For *why* the steps work see
 
 ## Common preconditions
 
-All four recipes assume:
+All five recipes assume:
 
 - **Writers are paused** for the migration window. `bergrebase` doesn't
   take catalog locks; a writer committing during a rebase creates a
@@ -141,17 +142,20 @@ UPDATE warehouse
  WHERE warehouse_name = 'my-warehouse';
 ```
 
-`TestRealWriters_BucketMove` runs exactly this sequence. **The whole
-warehouse moves at once:** after the edit Lakekeeper will not accept
+`TestRealWriters_BucketMove` runs exactly this sequence. Namespaces
+store a location of their own, which this does not touch, and creating a table
+in a namespace that names the old bucket fails. Run the `UPDATE namespace`
+statement from [§5](#5-new-storage-provider) as well.
+
+**The whole warehouse moves at once:** after the edit Lakekeeper will not accept
 new locations in the old bucket, so run `bergrb` with
 `--all-namespaces` and do not reopen writers until every table is
 across. Keep the same `key-prefix` on both sides: it is immutable too.
 
-If the endpoint or credentials also change, update them afterwards
-through the management API (`POST
-/management/v1/warehouse/{id}/storage`, with the profile now naming the
-new bucket). That combination has not been exercised against a real
-second endpoint; test it on a copy first.
+If the endpoint or credentials also change, follow
+[§5](#5-new-storage-provider). They have to change **before** `bergrb` runs,
+because Lakekeeper opens the rewritten metadata file itself when the table is
+registered.
 
 ### Polaris variant
 
@@ -273,7 +277,8 @@ the target catalog at their **old-bucket** pointers first, then let
    old bucket too, and `bergrebase` will fix both in step 6.
    On Lakekeeper, once every table is registered, edit the warehouse
    row to name the new bucket as in
-   [§1](#lakekeeper-variant). This ordering is verified on a single
+   [§1](#lakekeeper-variant), and switch its endpoint and credentials too if
+   they differ ([§5](#5-new-storage-provider)). This ordering is verified on a single
    catalog by `TestRealWriters_BucketMove`; a second catalog instance
    has not been exercised.
 6. Run `bergrb` against the **target** catalog with
@@ -367,8 +372,8 @@ single one-way move.
    The dump carried the storage profile *as it was on the source* —
    it points at the source bucket and source credentials and must be
    rewritten before the target instance is usable. The bucket can only
-   be changed in Postgres, before step 5: see
-   [§1](#lakekeeper-variant).
+   be changed in Postgres. All of it has to be done before step 5, in the
+   order of [§5](#5-new-storage-provider), steps 5 and 6.
 5. Run `bergrb` against the target Lakekeeper with the prefix
    mapping.
 6. Validate.
@@ -413,3 +418,165 @@ at the *same* S3 bucket. No `rclone`, no `bergrebase`, no drift —
 but no isolation either, since a write on the source is immediately
 visible on the mirror because they share storage. Use this only when
 "isolation" isn't a requirement.
+
+## 5. New storage provider
+
+Moves a whole Lakekeeper warehouse to another provider: new bucket, new endpoint
+and new credentials at once. Use it to take a warehouse to storage you own.
+
+`TestRealWriters_NewProvider` runs this procedure against Lakekeeper v0.12.4
+with two separate S3-compatible servers, stops the old one, and then reads and
+writes every table. It has not been run against a commercial provider; rehearse
+on a copy first ([§4](#4-disaster-recovery--staging-clone)).
+
+### If the bucket name can stay the same
+
+Bucket names are unique per provider or account, not across all of them, so the
+new provider may let you use the old name. Then every URI stays right, and the
+move is: pause writers, copy, do step 6 below, resume. No SQL and no `bergrb`.
+`TestRealWriters_NewProviderSameBucketName` covers it.
+
+### Procedure
+
+1. **Dry run**, with the command of step 7 plus `--dry-run --keep-going`. It
+   must exit 0. It names every table `bergrb` refuses; deal with those first
+   ([below](#tables-bergrb-refuses)).
+
+2. **Stop every writer**, not only new jobs. A process that has a table open
+   must exit: see [late writes](#late-writes). Leave them stopped until step 10.
+
+3. **Dump Lakekeeper's database.** This is the way back.
+
+   ```bash
+   pg_dump --clean --if-exists "$LAKEKEEPER_DB" > lakekeeper-before.sql
+   ```
+
+   Keep Lakekeeper's `PG_ENCRYPTION_KEY` too: the dump holds the old storage
+   credentials encrypted with it.
+
+4. **Copy the whole bucket**, keys unchanged, including anything that is not a
+   table, and compare.
+
+   ```bash
+   rclone copy old:old-bucket new:new-bucket
+   rclone check old:old-bucket new:new-bucket
+   ```
+
+5. **Change the bucket in Postgres**, with Lakekeeper stopped. Start it again
+   afterwards. The management API refuses both of these changes.
+
+   ```sql
+   BEGIN;
+   UPDATE warehouse
+      SET storage_profile = jsonb_set(storage_profile, '{bucket}', '"new-bucket"')
+    WHERE warehouse_name = 'my-warehouse';
+
+   UPDATE namespace
+      SET namespace_properties = jsonb_set(namespace_properties, '{location}',
+            to_jsonb('s3://new-bucket/' || substr(namespace_properties->>'location',
+                                                  length('s3://old-bucket/') + 1)))
+    WHERE starts_with(namespace_properties->>'location', 's3://old-bucket/')
+      AND warehouse_id = (SELECT warehouse_id FROM warehouse
+                           WHERE warehouse_name = 'my-warehouse');
+   COMMIT;
+   ```
+
+   Warehouse names are unique only within a project. With more than one project,
+   select by `warehouse_id`.
+
+6. **Change the endpoint and credentials through the management API.** Send the
+   complete profile: take the current one from `GET
+   /management/v1/warehouse/{id}` and change only what differs.
+   `key-prefix` has to stay.
+
+   ```http
+   POST /management/v1/warehouse/{id}/storage
+   Content-Type: application/json
+
+   {
+     "storage-profile": {
+       "type": "s3", "bucket": "new-bucket", "region": "auto",
+       "endpoint": "https://s3.new-provider.example",
+       "flavor": "s3-compat", "path-style-access": true, "sts-enabled": true
+     },
+     "storage-credential": {
+       "type": "s3", "credential-type": "access-key",
+       "aws-access-key-id": "...", "aws-secret-access-key": "..."
+     }
+   }
+   ```
+
+   Lakekeeper tests the new storage before it accepts. With `sts-enabled` the
+   new provider has to support `AssumeRole`.
+
+7. **Run `bergrb`** over the whole warehouse, with the old and new keys in
+   `SOURCE_AWS_*` and `TARGET_AWS_*`:
+
+   ```bash
+   bergrb \
+       --catalog-uri https://catalog.example.com/catalog \
+       --catalog-warehouse my-warehouse \
+       --catalog-token-from-env CATALOG_TOKEN \
+       --source-prefix s3://old-bucket/ --target-prefix s3://new-bucket/ \
+       --source-endpoint https://s3.old-provider.example --source-region auto \
+       --target-endpoint https://s3.new-provider.example --target-region auto \
+       --all-namespaces --keep-going
+   ```
+
+   Add `--source-path-style` / `--target-path-style` if the provider needs it.
+   `bergrb` moves the tables the catalog lists for its identity, so use one that
+   sees all of them. It does not move Iceberg views.
+
+8. **Run the same command again.** It must exit 0 and say that every table is
+   already migrated. Then look for what is left in the catalog:
+
+   ```bash
+   pg_dump "$LAKEKEEPER_DB" | grep -F 's3://old-bucket/'
+   ```
+
+   It must print nothing. What it can print is a table `bergrb` was not shown, a
+   view, or a dropped table that Lakekeeper still keeps for undelete.
+
+9. **Take the old storage away without deleting it**: disable its credentials in
+   a way you can undo, because going back needs them.
+   Compare row counts per table, read an older snapshot, and write to a test
+   table. Change the storage address and keys in everything that does not get
+   them from Lakekeeper.
+
+10. **Resume writers.** Delete the old bucket when you no longer want a way back.
+
+### Going back
+
+Until step 10 going back is easy, because `bergrb` only reads the old bucket:
+stop Lakekeeper, restore the dump, start it. Bucket, endpoint, credentials and
+every table are as they were. `TestRealWriters_NewProviderUnsupportedTable`
+does this after a finished move. **The first write at the new provider is the
+last easy point**: restoring the dump after it loses that write.
+
+To try again after going back, copy with `rclone copy --ignore-existing` and
+continue at step 5.
+
+### When something fails
+
+| What happened | What to do |
+|---|---|
+| `bergrb` was killed | Run it again with the same arguments. |
+| `bergrb` ran before step 6 | Every table fails with a 400 and stays where it was. Do step 6 and run it again. |
+| Validation says a file is missing | The copy is incomplete. `rclone copy --ignore-existing`, then run `bergrb` again. Never repeat a plain `rclone copy` once `bergrb` has run: it puts the old metadata back. |
+| Validation says something still points at the source prefix | A late write, or a plain re-copy. Go back, then start again at step 5. |
+
+#### Late writes
+
+| A writer commits... | Result |
+|---|---|
+| after the copy, before step 5 | Succeeds in the old bucket. `bergrb` reports the missing files; copy them and run it again. |
+| after step 6, to a table `bergrb` has not moved | Refused by Lakekeeper. Nothing is lost. |
+| after `bergrb` moved the table, having opened it before step 5 | **Accepted, and the table now points at the old bucket.** It reads normally until the old storage is gone. Step 8 finds it. Go back and start again at step 5; that write is lost. |
+
+#### Tables `bergrb` refuses
+
+Today these are V3 tables with deletion vectors. Moving without them leaves them
+registered in a bucket the warehouse no longer uses, so convert them before
+step 2: `CREATE TABLE copy AS SELECT * FROM original` creates a V2 table in
+DuckDB, and it loses the snapshot history. Drop the original and repeat the dry
+run.

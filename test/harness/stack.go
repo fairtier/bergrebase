@@ -38,6 +38,12 @@ type Stack struct {
 	MinIO      *MinIO
 	Lakekeeper *LakekeeperHandle
 
+	// Vended makes DuckDB and pyiceberg use the storage endpoint and temporary
+	// credentials the catalog hands out, as a workspace does, instead of
+	// MinIO's own. It needs an endpoint that resolves outside the Docker
+	// network; see StartProviders.
+	Vended bool
+
 	network  *testcontainers.DockerNetwork
 	postgres *postgres.PostgresContainer
 }
@@ -55,6 +61,9 @@ type LakekeeperHandle struct {
 	// warehouse= by name when no auth context is present, so this is
 	// the human-readable name ("rebase"), not the UUID.
 	Warehouse string
+
+	container testcontainers.Container
+	restarted func(origin string) // set by StartProviders
 }
 
 // StartStack brings up MinIO, PostgreSQL, and Lakekeeper on a shared
@@ -81,7 +90,20 @@ func StartStack(ctx context.Context, t *testing.T) *Stack {
 	runLakekeeperMigrate(ctx, t, net.Name)
 	lake := startLakekeeperOnNetwork(ctx, t, net.Name)
 	bootstrapLakekeeper(ctx, t, lake.BaseURI)
-	createWarehouse(ctx, t, lake, mi)
+	// Inside the network MinIO is reachable at http://minio:9000. The
+	// warehouse storage profile uses the in-network endpoint so
+	// Lakekeeper (running on the same network) can talk to it. It has no
+	// key-prefix, so the warehouse covers the whole bucket and tests can
+	// register tables at any path under s3://target/.
+	createWarehouse(ctx, t, lake, mi, map[string]any{
+		"type":              "s3",
+		"bucket":            mi.TargetBucket,
+		"endpoint":          "http://minio:9000",
+		"region":            "us-east-1",
+		"path-style-access": true,
+		"flavor":            "minio",
+		"sts-enabled":       false,
+	})
 
 	return &Stack{
 		MinIO:      mi,
@@ -97,11 +119,7 @@ func StartStack(ctx context.Context, t *testing.T) *Stack {
 func startMinIOOnNetwork(ctx context.Context, t *testing.T, networkName string) *MinIO {
 	t.Helper()
 
-	img := os.Getenv("BERGREBASE_TEST_MINIO_IMAGE")
-	if img == "" {
-		img = defaultMinioImage
-	}
-	c, err := minio.Run(ctx, img,
+	c, err := minio.Run(ctx, minioImage(),
 		network.WithNetworkName([]string{"minio"}, networkName),
 	)
 	if err != nil {
@@ -231,6 +249,12 @@ func startLakekeeperOnNetwork(ctx context.Context, t *testing.T, networkName str
 	}
 	t.Cleanup(func() { _ = c.Terminate(context.Background()) })
 
+	return &LakekeeperHandle{BaseURI: lakekeeperOrigin(ctx, t, c) + "/catalog", container: c}
+}
+
+// lakekeeperOrigin is the host-side address of a running Lakekeeper container.
+func lakekeeperOrigin(ctx context.Context, t *testing.T, c testcontainers.Container) string {
+	t.Helper()
 	host, err := c.Host(ctx)
 	if err != nil {
 		t.Fatalf("lakekeeper Host: %v", err)
@@ -239,9 +263,7 @@ func startLakekeeperOnNetwork(ctx context.Context, t *testing.T, networkName str
 	if err != nil {
 		t.Fatalf("lakekeeper MappedPort: %v", err)
 	}
-	return &LakekeeperHandle{
-		BaseURI: fmt.Sprintf("http://%s:%s/catalog", host, port.Port()),
-	}
+	return fmt.Sprintf("http://%s:%s", host, port.Port())
 }
 
 // bootstrapLakekeeper performs the one-shot init call. After this
@@ -280,14 +302,11 @@ func bootstrapLakekeeper(ctx context.Context, t *testing.T, baseURI string) {
 // createWarehouse provisions a warehouse on the bootstrapped Lakekeeper
 // pointing at the MinIO target bucket. The warehouse name is fixed to
 // "rebase" — tests use it as the catalog Warehouse field.
-func createWarehouse(ctx context.Context, t *testing.T, lake *LakekeeperHandle, mi *MinIO) {
+func createWarehouse(ctx context.Context, t *testing.T, lake *LakekeeperHandle, mi *MinIO, profile map[string]any) {
 	t.Helper()
 
 	mgmtURI := strings.TrimSuffix(lake.BaseURI, "/catalog") + "/management/v1/warehouse"
 
-	// Inside the network MinIO is reachable at http://minio:9000. The
-	// warehouse storage profile uses the in-network endpoint so
-	// Lakekeeper (running on the same network) can talk to it.
 	payload := map[string]any{
 		"warehouse-name": "rebase",
 		// Default project-id Lakekeeper uses when bootstrapped without
@@ -295,20 +314,8 @@ func createWarehouse(ctx context.Context, t *testing.T, lake *LakekeeperHandle, 
 		// /v1/config?warehouse=<UUID> — without it, Lakekeeper assigns
 		// an unauthenticated-user project that the catalog API won't
 		// resolve.
-		"project-id": "00000000-0000-0000-0000-000000000000",
-		// No key-prefix on the storage profile so the warehouse covers
-		// the whole bucket. Tests can then register tables at any path
-		// under s3://target/... without worrying about Lakekeeper
-		// rejecting paths outside the warehouse prefix.
-		"storage-profile": map[string]any{
-			"type":              "s3",
-			"bucket":            mi.TargetBucket,
-			"endpoint":          "http://minio:9000",
-			"region":            "us-east-1",
-			"path-style-access": true,
-			"flavor":            "minio",
-			"sts-enabled":       false,
-		},
+		"project-id":      "00000000-0000-0000-0000-000000000000",
+		"storage-profile": profile,
 		"storage-credential": map[string]any{
 			"type":                  "s3",
 			"credential-type":       "access-key",

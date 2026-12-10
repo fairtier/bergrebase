@@ -1,6 +1,7 @@
 package harness
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	_ "embed" // for the pyiceberg driver script
@@ -14,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -92,18 +94,31 @@ func (d DuckDB) Exec(t *testing.T, s *Stack, statements ...string) {
 // them. Add an ORDER BY for a stable comparison.
 func (d DuckDB) Query(t *testing.T, s *Stack, query string) [][]string {
 	t.Helper()
-	out := filepath.Join(t.TempDir(), "rows.csv")
-	d.run(t, s, fmt.Sprintf("COPY (%s) TO '%s' (FORMAT CSV, HEADER false);", query, out))
-	f, err := os.Open(out)
-	if err != nil {
-		t.Fatalf("open duckdb output: %v", err)
+	return d.QueryAll(t, s, query)[0]
+}
+
+// QueryAll runs several queries in one duckdb process and returns the rows of
+// each.
+func (d DuckDB) QueryAll(t *testing.T, s *Stack, queries ...string) [][][]string {
+	t.Helper()
+	dir := t.TempDir()
+	out := func(i int) string { return filepath.Join(dir, fmt.Sprintf("rows%d.csv", i)) }
+	var sql strings.Builder
+	for i, query := range queries {
+		fmt.Fprintf(&sql, "COPY (%s) TO '%s' (FORMAT CSV, HEADER false);\n", query, out(i))
 	}
-	defer func() { _ = f.Close() }()
-	rows, err := csv.NewReader(f).ReadAll()
-	if err != nil {
-		t.Fatalf("parse duckdb output: %v", err)
+	d.run(t, s, sql.String())
+	results := make([][][]string, len(queries))
+	for i := range queries {
+		raw, err := os.ReadFile(out(i))
+		if err != nil {
+			t.Fatalf("read duckdb output: %v", err)
+		}
+		if results[i], err = csv.NewReader(bytes.NewReader(raw)).ReadAll(); err != nil {
+			t.Fatalf("parse duckdb output: %v", err)
+		}
 	}
-	return rows
+	return results
 }
 
 // QueryInt64 runs a query returning one integer.
@@ -122,15 +137,16 @@ func (d DuckDB) QueryInt64(t *testing.T, s *Stack, query string) int64 {
 
 func (d DuckDB) run(t *testing.T, s *Stack, sql string) {
 	t.Helper()
-	endpoint := strings.TrimPrefix(s.MinIO.Endpoint, "http://")
-	prelude := strings.Join([]string{
-		"INSTALL iceberg", "LOAD iceberg", "INSTALL httpfs", "LOAD httpfs",
-		"SET TimeZone='UTC'",
-		fmt.Sprintf("CREATE OR REPLACE SECRET e2e_s3 (TYPE s3, KEY_ID '%s', SECRET '%s', ENDPOINT '%s', REGION 'us-east-1', URL_STYLE 'path', USE_SSL false)",
-			s.MinIO.AccessKey, s.MinIO.SecretKey, endpoint),
-		fmt.Sprintf("ATTACH '%s' AS lk (TYPE iceberg, ENDPOINT '%s', AUTHORIZATION_TYPE 'none', ACCESS_DELEGATION_MODE 'none')",
-			s.Lakekeeper.Warehouse, s.Lakekeeper.BaseURI),
-	}, ";\n") + ";\n"
+	stmts := []string{"INSTALL iceberg", "LOAD iceberg", "INSTALL httpfs", "LOAD httpfs", "SET TimeZone='UTC'"}
+	delegation := ""
+	if !s.Vended {
+		stmts = append(stmts, fmt.Sprintf("CREATE OR REPLACE SECRET e2e_s3 (TYPE s3, KEY_ID '%s', SECRET '%s', ENDPOINT '%s', REGION 'us-east-1', URL_STYLE 'path', USE_SSL false)",
+			s.MinIO.AccessKey, s.MinIO.SecretKey, strings.TrimPrefix(s.MinIO.Endpoint, "http://")))
+		delegation = ", ACCESS_DELEGATION_MODE 'none'"
+	}
+	stmts = append(stmts, fmt.Sprintf("ATTACH '%s' AS lk (TYPE iceberg, ENDPOINT '%s', AUTHORIZATION_TYPE 'none'%s)",
+		s.Lakekeeper.Warehouse, s.Lakekeeper.BaseURI, delegation))
+	prelude := strings.Join(stmts, ";\n") + ";\n"
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Minute)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, d.Bin, "-batch", "-bail", "-c", prelude+sql)
@@ -166,28 +182,10 @@ func NewPyIceberg(t *testing.T) PyIceberg {
 // Call runs op against namespace ns and decodes the JSON reply into out.
 func (p PyIceberg) Call(t *testing.T, s *Stack, ns, op string, args map[string]any, out any) {
 	t.Helper()
-	req := map[string]any{
-		"op":          op,
-		"namespace":   ns,
-		"catalog_uri": s.Lakekeeper.BaseURI,
-		"warehouse":   s.Lakekeeper.Warehouse,
-		"s3": map[string]string{
-			"endpoint":   s.MinIO.Endpoint,
-			"access_key": s.MinIO.AccessKey,
-			"secret_key": s.MinIO.SecretKey,
-		},
-	}
-	for k, v := range args {
-		req[k] = v
-	}
-	body, err := json.Marshal(req)
-	if err != nil {
-		t.Fatalf("marshal request: %v", err)
-	}
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Minute)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, p.python, "-I", p.script)
-	cmd.Stdin = bytes.NewReader(body)
+	cmd.Stdin = bytes.NewReader(p.request(t, s, ns, op, args))
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -201,6 +199,68 @@ func (p PyIceberg) Call(t *testing.T, s *Stack, ns, op string, args map[string]a
 	}
 }
 
+// OpenWriter starts a writer that has loaded the table but not written yet. The
+// returned function makes it append and reports the outcome.
+func (p PyIceberg) OpenWriter(t *testing.T, s *Stack, ns, table string, lo, hi int) func() error {
+	t.Helper()
+	cmd := exec.CommandContext(t.Context(), p.python, "-I", p.script)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatalf("stdin: %v", err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatalf("stdout: %v", err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start writer: %v", err)
+	}
+	if _, err := stdin.Write(p.request(t, s, ns, "late_append", map[string]any{"table": table, "lo": lo, "hi": hi})); err != nil {
+		t.Fatalf("send request: %v", err)
+	}
+	out := bufio.NewReader(stdout)
+	if line, err := out.ReadString('\n'); err != nil || line != "opened\n" {
+		t.Fatalf("writer did not open the table: %q, %v\n%s", line, err, stderr.String())
+	}
+	return func() error {
+		if _, err := io.WriteString(stdin, "go\n"); err != nil {
+			return err
+		}
+		_, _ = io.Copy(io.Discard, out)
+		if err := cmd.Wait(); err != nil {
+			return fmt.Errorf("%w: %s", err, stderr.String())
+		}
+		return nil
+	}
+}
+
+// request is one request line for the driver script.
+func (p PyIceberg) request(t *testing.T, s *Stack, ns, op string, args map[string]any) []byte {
+	t.Helper()
+	req := map[string]any{
+		"op":          op,
+		"namespace":   ns,
+		"catalog_uri": s.Lakekeeper.BaseURI,
+		"warehouse":   s.Lakekeeper.Warehouse,
+		"vended":      s.Vended,
+		"s3": map[string]string{
+			"endpoint":   s.MinIO.Endpoint,
+			"access_key": s.MinIO.AccessKey,
+			"secret_key": s.MinIO.SecretKey,
+		},
+	}
+	for k, v := range args {
+		req[k] = v
+	}
+	body, err := json.Marshal(req)
+	if err != nil {
+		t.Fatalf("marshal request: %v", err)
+	}
+	return append(body, '\n')
+}
+
 // BergrbRun is the outcome of one real bergrb process.
 type BergrbRun struct {
 	ExitCode int
@@ -212,37 +272,49 @@ type BergrbRun struct {
 // "--table", name as extra to move one table instead of the whole namespace.
 func (s *Stack) RunBergrb(t *testing.T, ns, sourcePrefix, targetPrefix string, extra ...string) BergrbRun {
 	t.Helper()
+	args := []string{"--namespace", ns}
+	if !slices.Contains(extra, "--table") {
+		args = append(args, "--all-tables")
+	}
+	return s.runBergrb(t, s.MinIO, s.MinIO, sourcePrefix, targetPrefix, nil, append(args, extra...)...)
+}
+
+// runBergrb runs the real binary with separate source and target storage. With
+// kill set, the process gets a SIGKILL when that channel is closed.
+func (s *Stack) runBergrb(t *testing.T, source, target *MinIO, sourcePrefix, targetPrefix string, kill <-chan struct{}, extra ...string) BergrbRun {
+	t.Helper()
 	bin := BuildBergrb(t)
 	args := []string{
 		"--catalog-uri", s.Lakekeeper.BaseURI,
 		"--catalog-warehouse", s.Lakekeeper.Warehouse,
 		"--source-prefix", sourcePrefix,
 		"--target-prefix", targetPrefix,
-		"--source-endpoint", s.MinIO.Endpoint, "--source-region", "us-east-1", "--source-path-style",
-		"--target-endpoint", s.MinIO.Endpoint, "--target-region", "us-east-1", "--target-path-style",
-		"--namespace", ns,
+		"--source-endpoint", source.Endpoint, "--source-region", "us-east-1", "--source-path-style",
+		"--target-endpoint", target.Endpoint, "--target-region", "us-east-1", "--target-path-style",
 	}
 	args = append(args, extra...)
-	single := false
-	for _, a := range extra {
-		single = single || a == "--table"
-	}
-	if !single {
-		args = append(args, "--all-tables")
-	}
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Minute)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Env = append(os.Environ(),
-		"SOURCE_AWS_ACCESS_KEY_ID="+s.MinIO.AccessKey, "SOURCE_AWS_SECRET_ACCESS_KEY="+s.MinIO.SecretKey,
-		"TARGET_AWS_ACCESS_KEY_ID="+s.MinIO.AccessKey, "TARGET_AWS_SECRET_ACCESS_KEY="+s.MinIO.SecretKey,
+		"SOURCE_AWS_ACCESS_KEY_ID="+source.AccessKey, "SOURCE_AWS_SECRET_ACCESS_KEY="+source.SecretKey,
+		"TARGET_AWS_ACCESS_KEY_ID="+target.AccessKey, "TARGET_AWS_SECRET_ACCESS_KEY="+target.SecretKey,
 	)
+	if kill != nil {
+		go func() {
+			select {
+			case <-kill:
+				cancel() // CommandContext kills the process.
+			case <-ctx.Done():
+			}
+		}()
+	}
 	out, err := cmd.CombinedOutput()
 	var exitErr *exec.ExitError
 	switch {
 	case err == nil:
 		return BergrbRun{Log: string(out)}
-	case errors.As(err, &exitErr):
+	case errors.As(err, &exitErr): // ExitCode is -1 after a signal.
 		return BergrbRun{ExitCode: exitErr.ExitCode(), Log: string(out)}
 	default:
 		t.Fatalf("run bergrb: %v", err)
@@ -345,6 +417,16 @@ func (s *Stack) SwapTableBack(ctx context.Context, t *testing.T, ns, name, metad
 // the management API and returns the HTTP status and body.
 func (s *Stack) UpdateWarehouseBucketViaAPI(ctx context.Context, t *testing.T, bucket string) (int, string) {
 	t.Helper()
+	return s.updateWarehouseStorage(ctx, t, map[string]any{
+		"type": "s3", "bucket": bucket, "endpoint": "http://minio:9000", "region": "us-east-1",
+		"path-style-access": true, "flavor": "minio", "sts-enabled": false,
+	}, s.MinIO)
+}
+
+// updateWarehouseStorage replaces the storage profile and credential of the
+// stack's only warehouse through the management API.
+func (s *Stack) updateWarehouseStorage(ctx context.Context, t *testing.T, profile map[string]any, creds *MinIO) (int, string) {
+	t.Helper()
 	base := strings.TrimSuffix(s.Lakekeeper.BaseURI, "/catalog")
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/management/v1/warehouse", nil)
 	if err != nil {
@@ -364,13 +446,10 @@ func (s *Stack) UpdateWarehouseBucketViaAPI(ctx context.Context, t *testing.T, b
 		t.Fatalf("list warehouses: %v, %d warehouses", err, len(list.Warehouses))
 	}
 	body, err := json.Marshal(map[string]any{
-		"storage-profile": map[string]any{
-			"type": "s3", "bucket": bucket, "endpoint": "http://minio:9000", "region": "us-east-1",
-			"path-style-access": true, "flavor": "minio", "sts-enabled": false,
-		},
+		"storage-profile": profile,
 		"storage-credential": map[string]any{
 			"type": "s3", "credential-type": "access-key",
-			"aws-access-key-id": s.MinIO.AccessKey, "aws-secret-access-key": s.MinIO.SecretKey,
+			"aws-access-key-id": creds.AccessKey, "aws-secret-access-key": creds.SecretKey,
 		},
 	})
 	if err != nil {
@@ -475,4 +554,47 @@ func OCFMetadata(t *testing.T, raw []byte) map[string][]byte {
 	}
 	defer func() { _ = rd.Close() }()
 	return rd.Metadata()
+}
+
+// AvroStrings returns every string and byte value in an Avro object container
+// file, in its header and in each record, whatever field holds it. It reads with
+// the file's own schema, so a field no Iceberg library knows shows up as well.
+func AvroStrings(t *testing.T, raw []byte) []string {
+	t.Helper()
+	rd, err := ocf.NewReader(bytes.NewReader(raw))
+	if err != nil {
+		t.Fatalf("decode OCF header: %v", err)
+	}
+	defer func() { _ = rd.Close() }()
+	var found []string
+	for _, v := range rd.Metadata() {
+		found = append(found, string(v))
+	}
+	for {
+		var record any
+		if err := rd.Decode(&record); errors.Is(err, io.EOF) {
+			return found
+		} else if err != nil {
+			t.Fatalf("decode record: %v", err)
+		}
+		found = appendStrings(found, record)
+	}
+}
+
+func appendStrings(found []string, v any) []string {
+	switch v := v.(type) {
+	case string:
+		return append(found, v)
+	case []byte:
+		return append(found, string(v))
+	case []any:
+		for _, item := range v {
+			found = appendStrings(found, item)
+		}
+	case map[string]any:
+		for _, item := range v {
+			found = appendStrings(found, item)
+		}
+	}
+	return found
 }

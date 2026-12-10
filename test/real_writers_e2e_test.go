@@ -92,44 +92,76 @@ type pyRead struct {
 	Snapshots map[string]int64 `json:"snapshots"`
 }
 
+// tableRef names a table in a warehouse.
+type tableRef struct{ ns, name string }
+
+func (r tableRef) String() string { return r.ns + "." + r.name }
+
+// pair is the form the pyiceberg driver takes a table in.
+func (r tableRef) pair() [2]string { return [2]string{r.ns, r.name} }
+
 func captureState(ctx context.Context, t *testing.T, s *harness.Stack, reader harness.DuckDB, py *harness.PyIceberg, ns, table string) tableState {
 	t.Helper()
-	cat := s.LoadCatalogTable(ctx, t, ns, table)
-	st := tableState{
-		snapshots:  map[int64]int64{},
-		current:    cat.CurrentSnapshot,
-		nextRowID:  cat.NextRowID,
-		timeTravel: map[int64]int64{},
-	}
-	for _, sn := range cat.Snapshots {
-		st.snapshots[sn.ID] = sn.SequenceNumber
+	ref := tableRef{ns, table}
+	return captureStates(ctx, t, s, reader, py, []tableRef{ref})[ref]
+}
+
+// captureStates reads several tables with one process per reader.
+func captureStates(ctx context.Context, t *testing.T, s *harness.Stack, reader harness.DuckDB, py *harness.PyIceberg, refs []tableRef) map[tableRef]tableState {
+	t.Helper()
+	states := map[tableRef]tableState{}
+	var queries []string
+	for _, ref := range refs {
+		cat := s.LoadCatalogTable(ctx, t, ref.ns, ref.name)
+		st := tableState{
+			snapshots:  map[int64]int64{},
+			current:    cat.CurrentSnapshot,
+			nextRowID:  cat.NextRowID,
+			timeTravel: map[int64]int64{},
+		}
+		// Starts with a branch of no rows, so a table without snapshots has a query too.
+		perSnapshot := []string{"SELECT 0 AS id, 0 AS n WHERE false"}
+		for _, sn := range cat.Snapshots {
+			st.snapshots[sn.ID] = sn.SequenceNumber
+			perSnapshot = append(perSnapshot, fmt.Sprintf("SELECT %d, count(*) FROM lk.%s AT (VERSION => %d)", sn.ID, ref, sn.ID))
+		}
+		queries = append(queries, fmt.Sprintf("SELECT * FROM lk.%s ORDER BY ALL", ref), strings.Join(perSnapshot, " UNION ALL "))
+		states[ref] = st
 	}
 	if py != nil {
-		st.py = &pyRead{}
-		py.Call(t, s, ns, "read", map[string]any{"table": table}, st.py)
+		pairs := make([][2]string, len(refs))
+		for i, ref := range refs {
+			pairs[i] = ref.pair()
+		}
+		var reads []pyRead
+		py.Call(t, s, "", "read", map[string]any{"tables": pairs}, &reads)
+		for i, ref := range refs {
+			st := states[ref]
+			st.py = &reads[i]
+			states[ref] = st
+		}
 	}
 	if reader.Bin == "" { // pyiceberg only; see noDuckDBReader.
-		return st
+		return states
 	}
-	st.rows = reader.Query(t, s, fmt.Sprintf("SELECT * FROM lk.%s.%s ORDER BY ALL", ns, table))
-	var perSnapshot []string
-	for _, sn := range cat.Snapshots {
-		perSnapshot = append(perSnapshot, fmt.Sprintf("SELECT %d, count(*) FROM lk.%s.%s AT (VERSION => %d)", sn.ID, ns, table, sn.ID))
-	}
-	if len(perSnapshot) > 0 {
-		for _, row := range reader.Query(t, s, strings.Join(perSnapshot, " UNION ALL ")) {
+	results := reader.QueryAll(t, s, queries...)
+	for i, ref := range refs {
+		st := states[ref]
+		st.rows = results[2*i]
+		for _, row := range results[2*i+1] {
 			id, err := strconv.ParseInt(row[0], 10, 64)
 			if err != nil {
-				t.Fatalf("%s: bad snapshot id %v: %v", table, row, err)
+				t.Fatalf("%s: bad snapshot id %v: %v", ref, row, err)
 			}
 			n, err := strconv.ParseInt(row[1], 10, 64)
 			if err != nil {
-				t.Fatalf("%s: bad count %v: %v", table, row, err)
+				t.Fatalf("%s: bad count %v: %v", ref, row, err)
 			}
 			st.timeTravel[id] = n
 		}
+		states[ref] = st
 	}
-	return st
+	return states
 }
 
 // noDuckDBReader leaves DuckDB out of a state comparison, for tables it cannot

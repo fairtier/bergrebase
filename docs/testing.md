@@ -72,6 +72,12 @@ Without them, a plain `go test ./test/...` **skips** the tests it cannot run.
 Set `BERGREBASE_TEST_REQUIRE_ALL=1` to make that a failure, as CI does.
 `BERGREBASE_TEST_SCALE=N` multiplies `TestRealWriters_Scale`.
 
+The `TestRealWriters_NewProvider*` tests run two S3 servers with their own
+addresses and credentials. DuckDB and pyiceberg read and write there with the
+temporary credentials Lakekeeper vends; every other test uses static keys. They
+need container IPs that the host can reach, so they run on Linux only. Objects
+are copied by the test itself, not by `rclone`.
+
 The diagram below is the hand-built-fixture flow; for real-writer tests the
 writer and the reader sit on either side of the same catalog.
 
@@ -146,6 +152,11 @@ message** (refusal must name the unsupported feature: "Puffin" and
 | `TestRealWriters_DuckDBContentHeaderBug` | DuckDB ≤ 1.5.4           | delete manifests labelled `content=data` in their header                                                  |
 | `TestRealWriters_V3RowLineage`           | DuckDB (V3)              | every manifest's `first_row_id` survives; deletion vectors are refused and the table is untouched         |
 | `TestRealWriters_BucketMove`             | DuckDB                   | `docs/migration-recipes.md` §1: refused without the warehouse row edit, correct with it                   |
+| `TestRealWriters_NewProvider`            | each DuckDB in the matrix, pyiceberg | `docs/migration-recipes.md` §5: new bucket, endpoint and credentials, then the old server is stopped. Rows, history, writes, and no old address in any field of any reachable Avro file |
+| `TestRealWriters_NewProviderKilled`      | DuckDB                   | `bergrb` killed at many points and run again                                                             |
+| `TestRealWriters_NewProviderLateWrites`  | DuckDB, pyiceberg        | commits after the copy, after the switch and after `bergrb`: what is refused, what is reported, how to recover |
+| `TestRealWriters_NewProviderUnsupportedTable` | DuckDB (V3)         | the dry run names the table; restoring the Lakekeeper database undoes a whole move                       |
+| `TestRealWriters_NewProviderSameBucketName` | DuckDB, pyiceberg     | same bucket name at the new provider: copy plus one API call, no `bergrb`                                |
 | `TestRealWriters_UpgradedTable`          | pyiceberg (v1 upgraded to v2) | `manifest_length` equals the object size in every list; a second migration works                     |
 | `TestRealWriters_IncompleteCopy`         | DuckDB                   | a re-run keeps failing while files are missing; swap-back and finishing the copy both recover            |
 | `TestRealWriters_ValidationSeesWholeCopy` | DuckDB                   | any one live data or delete file missing fails validation; so does a source re-copied over the rebase, whole or only its data directory |
@@ -159,7 +170,8 @@ The `bergrb` binary runs a built-in post-rebase validation:
    captured before the swap.
 2. Assert no path-bearing field of the new `metadata.json` (location,
    manifest lists, metadata-log, statistics, `write.*.path`) and no manifest
-   or file URI of the current snapshot still starts with the source prefix.
+   or file URI or `referenced_data_file` of the current snapshot still starts
+   with the source prefix.
    This catches a source re-copied over the rewritten metadata, whose URIs
    target credentials might still resolve.
 3. `HEAD` every live (not DELETED) data and delete file of the current
