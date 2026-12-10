@@ -12,7 +12,9 @@ ARG BASE_VARIANT=trixie
 ############################
 # STEP 1 build the binary
 ############################
-FROM golang:${GO_VERSION}-${BASE_VARIANT} AS builder
+# Runs on the build platform: CGO is off, so Go cross-compiles for the target
+# and no emulation is needed.
+FROM --platform=$BUILDPLATFORM golang:${GO_VERSION}-${BASE_VARIANT} AS builder
 
 LABEL org.opencontainers.image.title="bergrebase"
 LABEL org.opencontainers.image.source="https://github.com/fairtier/bergrebase"
@@ -21,9 +23,9 @@ LABEL org.opencontainers.image.licenses="Apache-2.0"
 WORKDIR /app
 
 ENV GOOS=linux \
-    GOARCH=amd64 \
     CGO_ENABLED=0 \
     GOAMD64=v3
+ARG TARGETARCH
 
 COPY go.mod go.sum* ./
 RUN --mount=type=cache,target=/go/pkg/mod \
@@ -33,7 +35,7 @@ COPY . .
 
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
-    go build -o /out/bergrb ./cmd/bergrb
+    GOARCH=${TARGETARCH} go build -o /out/bergrb ./cmd/bergrb
 
 ############################
 # STEP 2 distroless static
