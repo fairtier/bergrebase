@@ -286,6 +286,7 @@ docker build -t bergrebase:dev .
 
 Go 1.26. The Docker build uses `CGO_ENABLED=0`, `GOAMD64=v3`, and a
 distroless nonroot final stage.
+Releases publish it for amd64 and arm64.
 
 ## Running on Kubernetes
 
