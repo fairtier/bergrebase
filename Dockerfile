@@ -6,7 +6,7 @@
 # in go.mod — move the two together (CI resolves its toolchain from go.mod;
 # this pin is the only hand-maintained copy). The `go 1.26.0` directive stays
 # the minimum language version.
-ARG GO_VERSION=1.26.11
+ARG GO_VERSION=1.26.12
 ARG BASE_VARIANT=trixie
 
 ############################
