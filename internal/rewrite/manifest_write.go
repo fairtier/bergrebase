@@ -241,11 +241,12 @@ func writeRewrittenManifest(ctx context.Context, src, target Storage, mf iceberg
 }
 
 // minVersionWithReferencedDataFile is the first format version whose manifest
-// schema in iceberg-go has referenced_data_file (field 143). The Iceberg spec
-// allows the field on V2 too, but iceberg-go's v2 schema does not, so a rewritten
-// V2 manifest loses it. That is safe: it is only an index hint, and readers fall
-// back to the delete file's own file_path column.
-const minVersionWithReferencedDataFile = 3
+// schema in iceberg-go has referenced_data_file (field 143). It has to match that
+// schema: if iceberg-go writes the field and the rewriter skips it, it keeps the
+// source URI, and a reader that matches delete files by it finds no data file and
+// brings deleted rows back. iceberg-go before 0.8.0 had the field on V3 only. V1
+// has no delete files.
+const minVersionWithReferencedDataFile = 2
 
 // referencedDataFileHit reports what happens to an entry's referenced_data_file.
 // In a manifest whose format cannot keep the field, New is empty: it is dropped.
@@ -448,14 +449,14 @@ func parseOCFMetadata(raw []byte) (pairs [][2][]byte, end int, ok bool) {
 // writer allocates fresh values, changing the _row_id of every row in a V3
 // table with more than one snapshot.
 func preserveSequenceNumbers(newMF, originalMF iceberg.ManifestFile) (iceberg.ManifestFile, error) {
-	b := iceberg.NewManifestFile(
+	b := iceberg.NewManifestBuilder(
 		newMF.Version(),
 		newMF.FilePath(),
 		newMF.Length(),
 		newMF.PartitionSpecID(),
 		newMF.SnapshotID(),
 	).
-		SequenceNum(originalMF.SequenceNum(), originalMF.MinSequenceNum()).
+		SequenceNumber(originalMF.SequenceNumber(), originalMF.MinSequenceNumber()).
 		Content(originalMF.ManifestContent()).
 		AddedFiles(newMF.AddedDataFiles()).
 		AddedRows(newMF.AddedRows()).

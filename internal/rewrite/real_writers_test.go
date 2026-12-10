@@ -145,7 +145,7 @@ func TestResolveManifestListHeader_FillsFromMetadata(t *testing.T) {
 
 func TestResolveManifestListHeader_VersionFromListSchema(t *testing.T) {
 	// A v2-era list in a table since upgraded to v3 stays v2.
-	v2 := iceberg.NewManifestFile(2, "s3://old/m.avro", 1, 0, 7).Build()
+	v2 := iceberg.NewManifestBuilder(2, "s3://old/m.avro", 1, 0, 7).Build()
 	_, version, err := resolveManifestListHeader(ManifestListHeader{}, 0, SnapshotJSON{SnapshotID: 7, SequenceNumber: ptr(1)}, 3, []iceberg.ManifestFile{v2})
 	if err != nil {
 		t.Fatalf("resolve: %v", err)
@@ -176,7 +176,7 @@ func TestResolveManifestListHeader_V3RefusesLostLineage(t *testing.T) {
 		t.Errorf("no first-row-id anywhere: err = %v", err)
 	}
 	snap.FirstRowID = ptr(0)
-	noRowID := iceberg.NewManifestFile(3, "s3://old/m.avro", 1, 0, 7).Build()
+	noRowID := iceberg.NewManifestBuilder(3, "s3://old/m.avro", 1, 0, 7).Build()
 	if _, _, err := resolveManifestListHeader(ManifestListHeader{}, 3, snap, 3, []iceberg.ManifestFile{noRowID}); !errors.Is(err, ErrUnsupportedFeature) {
 		t.Errorf("data manifest without first_row_id: err = %v", err)
 	}
@@ -193,7 +193,7 @@ func statusManifest(t *testing.T, uri string, snapshotID int64) (iceberg.Manifes
 			t.Fatal(err)
 		}
 		sid := entrySnapshot
-		return iceberg.NewManifestEntryBuilder(status, &sid, b.Build()).SequenceNum(1).FileSequenceNum(1).Build()
+		return iceberg.NewManifestEntryBuilder(status, &sid, b.Build()).DataSequenceNumber(1).FileSequenceNumber(1).Build()
 	}
 	buf := &bytes.Buffer{}
 	mf, err := iceberg.WriteManifest(uri, buf, 2, spec, schema, snapshotID, []iceberg.ManifestEntry{
@@ -204,7 +204,7 @@ func statusManifest(t *testing.T, uri string, snapshotID int64) (iceberg.Manifes
 	if err != nil {
 		t.Fatal(err)
 	}
-	return iceberg.NewManifestFile(2, uri, mf.Length(), 0, snapshotID).SequenceNum(1, 1).
+	return iceberg.NewManifestBuilder(2, uri, mf.Length(), 0, snapshotID).SequenceNumber(1, 1).
 		AddedFiles(1).ExistingFiles(1).DeletedFiles(1).Build(), buf.Bytes()
 }
 
@@ -350,12 +350,12 @@ func TestRewriteManifest_KeepsFirstRowID(t *testing.T) {
 		t.Fatal(err)
 	}
 	sid := int64(5)
-	entry := iceberg.NewManifestEntryBuilder(iceberg.EntryStatusADDED, &sid, b.Build()).SequenceNum(2).FileSequenceNum(2).Build()
+	entry := iceberg.NewManifestEntryBuilder(iceberg.EntryStatusADDED, &sid, b.Build()).DataSequenceNumber(2).FileSequenceNumber(2).Build()
 	buf := &bytes.Buffer{}
 	if _, err := iceberg.WriteManifest(uri, buf, 3, spec, schema, sid, []iceberg.ManifestEntry{entry}); err != nil {
 		t.Fatal(err)
 	}
-	mf := iceberg.NewManifestFile(3, uri, int64(buf.Len()), 0, sid).SequenceNum(2, 2).AddedFiles(1).AddedRows(100).Build()
+	mf := iceberg.NewManifestBuilder(3, uri, int64(buf.Len()), 0, sid).SequenceNumber(2, 2).AddedFiles(1).AddedRows(100).Build()
 	if err := setManifestFirstRowID(mf, ptr(1000)); err != nil {
 		t.Fatal(err)
 	}

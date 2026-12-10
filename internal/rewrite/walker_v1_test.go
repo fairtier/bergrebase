@@ -99,7 +99,7 @@ func TestEngine_RewriteTable_V1_FlatManifests(t *testing.T) {
 
 	// Read the rewritten V1 manifest back. Use NewManifestFile(1, ...)
 	// to drive the V1 reader path.
-	mfRead := iceberg.NewManifestFile(1, wantNewManifest, int64(len(rewrittenRaw)), 0, snapID).Build()
+	mfRead := iceberg.NewManifestBuilder(1, wantNewManifest, int64(len(rewrittenRaw)), 0, snapID).Build()
 	entries, err := iceberg.ReadManifest(mfRead, bytes.NewReader(rewrittenRaw), false)
 	if err != nil {
 		t.Fatalf("read rewritten V1 manifest: %v", err)

@@ -104,7 +104,7 @@ func TestDuckDBOracle_MultiSnapshot(t *testing.T) {
 			t.Fatalf("DataFileBuilder: %v", err)
 		}
 		entry := iceberg.NewManifestEntryBuilder(iceberg.EntryStatusADDED, &s.id, dfb.Build()).
-			SequenceNum(s.seq).FileSequenceNum(s.seq).Build()
+			DataSequenceNumber(s.seq).FileSequenceNumber(s.seq).Build()
 
 		manBuf := &bytes.Buffer{}
 		mf, err := iceberg.WriteManifest(s.manURI, manBuf, 2, spec, schema, s.id, []iceberg.ManifestEntry{entry})

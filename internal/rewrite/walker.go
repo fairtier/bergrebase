@@ -339,5 +339,5 @@ func loadV1ManifestDescriptor(ctx context.Context, src Storage, uri string, snap
 	if err != nil {
 		return nil, fmt.Errorf("HEAD V1 manifest %s: %w", uri, err)
 	}
-	return iceberg.NewManifestFile(1, uri, size, 0, snapshotID).Build(), nil
+	return iceberg.NewManifestBuilder(1, uri, size, 0, snapshotID).Build(), nil
 }

@@ -37,8 +37,8 @@ func buildV2Manifest(t *testing.T, manifestURI, dataFileURI string, snapshotID i
 	}
 	df := dfb.Build()
 	entry := iceberg.NewManifestEntryBuilder(iceberg.EntryStatusADDED, &snapshotID, df).
-		SequenceNum(1).
-		FileSequenceNum(1).
+		DataSequenceNumber(1).
+		FileSequenceNumber(1).
 		Build()
 
 	buf := &bytes.Buffer{}
@@ -181,7 +181,7 @@ func buildV2DeleteManifest(t *testing.T, manifestURI, deleteFileURI string, cont
 	}
 	df := dfb.Build()
 	entry := iceberg.NewManifestEntryBuilder(iceberg.EntryStatusADDED, &snapshotID, df).
-		SequenceNum(1).FileSequenceNum(1).Build()
+		DataSequenceNumber(1).FileSequenceNumber(1).Build()
 
 	buf := &bytes.Buffer{}
 	cnt := &countingWriter{w: buf}
@@ -201,8 +201,8 @@ func buildV2DeleteManifest(t *testing.T, manifestURI, deleteFileURI string, cont
 	if err != nil {
 		t.Fatalf("ToManifestFile: %v", err)
 	}
-	mf = iceberg.NewManifestFile(mf.Version(), mf.FilePath(), mf.Length(), mf.PartitionSpecID(), mf.SnapshotID()).
-		SequenceNum(1, 1).
+	mf = iceberg.NewManifestBuilder(mf.Version(), mf.FilePath(), mf.Length(), mf.PartitionSpecID(), mf.SnapshotID()).
+		SequenceNumber(1, 1).
 		Content(iceberg.ManifestContentDeletes).
 		AddedFiles(mf.AddedDataFiles()).
 		AddedRows(mf.AddedRows()).
@@ -280,7 +280,7 @@ func TestRewriteManifestList_RoundTripV2(t *testing.T) {
 // catches drift before production does.
 func TestSetDataFilePath_HappyPath(t *testing.T) {
 	_, raw := buildV2Manifest(t, "s3://old/m.avro", "s3://old/data/f.parquet", 1)
-	mfList := iceberg.NewManifestFile(2, "s3://old/m.avro", int64(len(raw)), 0, 1).Build()
+	mfList := iceberg.NewManifestBuilder(2, "s3://old/m.avro", int64(len(raw)), 0, 1).Build()
 	entries, err := iceberg.ReadManifest(mfList, bytes.NewReader(raw), false)
 	if err != nil {
 		t.Fatalf("read manifest: %v", err)
@@ -296,7 +296,7 @@ func TestSetDataFilePath_HappyPath(t *testing.T) {
 
 func TestSetDataFileReferencedDataFile_HappyPath(t *testing.T) {
 	_, raw := buildV2Manifest(t, "s3://old/m.avro", "s3://old/data/f.parquet", 1)
-	mfList := iceberg.NewManifestFile(2, "s3://old/m.avro", int64(len(raw)), 0, 1).Build()
+	mfList := iceberg.NewManifestBuilder(2, "s3://old/m.avro", int64(len(raw)), 0, 1).Build()
 	entries, err := iceberg.ReadManifest(mfList, bytes.NewReader(raw), false)
 	if err != nil {
 		t.Fatalf("read manifest: %v", err)

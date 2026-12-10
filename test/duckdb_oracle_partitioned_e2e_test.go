@@ -96,7 +96,7 @@ func TestDuckDBOracle_Partitioned(t *testing.T) {
 		}
 		sid := snapID
 		entries = append(entries, iceberg.NewManifestEntryBuilder(iceberg.EntryStatusADDED, &sid, dfb.Build()).
-			SequenceNum(seqNum).FileSequenceNum(seqNum).Build())
+			DataSequenceNumber(seqNum).FileSequenceNumber(seqNum).Build())
 		keysToCopy = append(keysToCopy, strings.TrimPrefix(f.uri, "s3://"+mi.SourceBucket+"/"))
 	}
 

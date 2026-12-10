@@ -78,7 +78,7 @@ func TestEngine_E2E_Partitioned(t *testing.T) {
 		}
 		sid := snapID
 		entries = append(entries, iceberg.NewManifestEntryBuilder(iceberg.EntryStatusADDED, &sid, dfb.Build()).
-			SequenceNum(1).FileSequenceNum(1).Build())
+			DataSequenceNumber(1).FileSequenceNumber(1).Build())
 	}
 
 	manURI := srcURI("metadata/m1.avro")
@@ -153,7 +153,7 @@ func TestEngine_E2E_Partitioned(t *testing.T) {
 	if err != nil {
 		t.Fatalf("get rewritten manifest: %v", err)
 	}
-	mfList := iceberg.NewManifestFile(2, newManURI, int64(len(newManRaw)), 0, snapID).Build()
+	mfList := iceberg.NewManifestBuilder(2, newManURI, int64(len(newManRaw)), 0, snapID).Build()
 	gotEntries, err := iceberg.ReadManifest(mfList, bytes.NewReader(newManRaw), false)
 	if err != nil {
 		t.Fatalf("read rewritten manifest: %v", err)

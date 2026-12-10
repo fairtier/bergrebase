@@ -4,8 +4,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
-	"strconv"
+	"maps"
 	"strings"
 	"testing"
 
@@ -49,7 +50,7 @@ func writeTestManifest(t *testing.T, version int, uri string, snapshotID int64, 
 			b = b.ReferencedDataFile(e.ref)
 		}
 		sid := e.snapshot
-		entry := iceberg.NewManifestEntryBuilder(e.status, &sid, b.Build()).SequenceNum(e.seq).FileSequenceNum(e.seq).Build()
+		entry := iceberg.NewManifestEntryBuilder(e.status, &sid, b.Build()).DataSequenceNumber(e.seq).FileSequenceNumber(e.seq).Build()
 		switch e.status {
 		case iceberg.EntryStatusADDED:
 			err = w.Add(entry)
@@ -65,7 +66,7 @@ func writeTestManifest(t *testing.T, version int, uri string, snapshotID int64, 
 	if err := w.Close(); err != nil {
 		t.Fatal(err)
 	}
-	mf := iceberg.NewManifestFile(version, uri, int64(buf.Len()), 0, snapshotID).SequenceNum(1, 1).Content(content).AddedRows(10).Build()
+	mf := iceberg.NewManifestBuilder(version, uri, int64(buf.Len()), 0, snapshotID).SequenceNumber(1, 1).Content(content).AddedRows(10).Build()
 	return mf, buf.Bytes()
 }
 
@@ -429,58 +430,61 @@ func TestValidateAfterSwap_TombstoneFirst_NoFalsePass(t *testing.T) {
 	}
 }
 
-// iceberg-go's v2 schema has no field 143, so V2 drops referenced_data_file; the
-// hit has to say so. V3 keeps it, rewritten.
-func TestReferencedDataFile_DroppedOnV2_KeptOnV3(t *testing.T) {
+// A stale referenced_data_file brings deleted rows back in readers that match
+// delete files by it, so every entry's reference has to move, tombstones included,
+// and the dry run has to say the same as the live run.
+func TestReferencedDataFile_RewrittenOnV2AndV3(t *testing.T) {
 	const manURI = "s3://old/t/metadata/d.avro"
-	const delURI = "s3://old/t/data/pos.parquet"
-	const ref = "s3://old/t/data/a.parquet"
-	for _, tc := range []struct {
-		version int
-		wantNew string
-	}{{2, ""}, {3, "s3://new/t/data/a.parquet"}} {
-		// iceberg-go will not write field 143 on V2, but DuckDB 2.0 does. A v3
-		// encoding relabelled v2 has that shape: the field, in a v2 manifest.
-		_, raw := writeTestManifest(t, 3, manURI, 5, iceberg.ManifestContentDeletes, []testEntry{
-			{status: iceberg.EntryStatusADDED, path: delURI, snapshot: 5, seq: 1, content: iceberg.EntryContentPosDeletes, ref: ref},
-		})
-		raw = editOCF(t, raw, "format-version", []byte(strconv.Itoa(tc.version)))
-		mf := iceberg.NewManifestFile(tc.version, manURI, int64(len(raw)), 0, 5).SequenceNum(1, 1).Content(iceberg.ManifestContentDeletes).Build()
+	statuses := []iceberg.ManifestEntryStatus{iceberg.EntryStatusADDED, iceberg.EntryStatusEXISTING, iceberg.EntryStatusDELETED}
+	for _, version := range []int{2, 3} {
 		st := newMemStorage()
-		st.objects[manURI] = raw
-		st.objects[delURI] = encodePosDeleteBody(t, []string{ref})
-		refHit := func(hits []PathHit) *PathHit {
-			for i := range hits {
-				if strings.HasSuffix(hits[i].Field, "referenced_data_file") {
-					return &hits[i]
-				}
-			}
-			return nil
+		var in []testEntry
+		want := map[string]string{} // rewritten delete file -> rewritten reference
+		for _, status := range statuses {
+			del, ref := fmt.Sprintf("t/data/pos-%d.parquet", status), fmt.Sprintf("t/data/a-%d.parquet", status)
+			in = append(in, testEntry{status: status, path: "s3://old/" + del, snapshot: 5, seq: 1, content: iceberg.EntryContentPosDeletes, ref: "s3://old/" + ref})
+			st.objects["s3://old/"+del] = encodePosDeleteBody(t, []string{"s3://old/" + ref})
+			want["s3://new/"+del] = "s3://new/" + ref
 		}
+		mf, raw := writeTestManifest(t, version, manURI, 5, iceberg.ManifestContentDeletes, in)
+		st.objects[manURI] = raw
+
 		walked, err := WalkManifest(context.Background(), st, mf, testMapping)
 		if err != nil {
-			t.Fatalf("v%d walk: %v", tc.version, err)
+			t.Fatalf("v%d walk: %v", version, err)
 		}
-		if h := refHit(walked); h == nil || h.New != tc.wantNew {
-			t.Errorf("v%d dry run hit = %+v, want New %q", tc.version, h, tc.wantNew)
-		}
-		newMF, hits, err := RewriteManifest(context.Background(), st, st, mf, testMapping)
+		newMF, rewritten, err := RewriteManifest(context.Background(), st, st, mf, testMapping)
 		if err != nil {
-			t.Fatalf("v%d rewrite: %v", tc.version, err)
+			t.Fatalf("v%d rewrite: %v", version, err)
 		}
-		if h := refHit(hits); h == nil || h.New != tc.wantNew {
-			t.Errorf("v%d live hit = %+v, want New %q", tc.version, h, tc.wantNew)
+		for name, hits := range map[string][]PathHit{"dry run": walked, "live": rewritten} {
+			refs := 0
+			for _, h := range hits {
+				if !strings.HasSuffix(h.Field, "referenced_data_file") {
+					continue
+				}
+				refs++
+				if h.New != testMapping.Apply(h.Old) || !h.Rewritten() {
+					t.Errorf("v%d %s hit = %+v", version, name, h)
+				}
+			}
+			if refs != len(in) {
+				t.Errorf("v%d %s reported %d references, want %d", version, name, refs, len(in))
+			}
 		}
+
 		entries, err := iceberg.ReadManifest(newMF, bytes.NewReader(st.objects[newMF.FilePath()]), false)
 		if err != nil {
 			t.Fatal(err)
 		}
-		got := entries[0].DataFile().ReferencedDataFile()
-		if tc.wantNew == "" && got != nil {
-			t.Errorf("v2 manifest kept referenced_data_file %q: the dropped claim is out of date", *got)
+		got := map[string]string{}
+		for _, e := range entries {
+			if ref := e.DataFile().ReferencedDataFile(); ref != nil {
+				got[e.DataFile().FilePath()] = *ref
+			}
 		}
-		if tc.wantNew != "" && (got == nil || *got != tc.wantNew) {
-			t.Errorf("v3 referenced_data_file = %v, want %q", got, tc.wantNew)
+		if !maps.Equal(got, want) {
+			t.Errorf("v%d references:\n got  %v\n want %v", version, got, want)
 		}
 	}
 }

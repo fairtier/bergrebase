@@ -57,7 +57,7 @@ func TestEngine_RefusesV3DeletionVectors_E2E(t *testing.T) {
 	}
 	sid := snapID
 	delEntry := iceberg.NewManifestEntryBuilder(iceberg.EntryStatusADDED, &sid, dfb.Build()).
-		SequenceNum(seqNum).FileSequenceNum(seqNum).Build()
+		DataSequenceNumber(seqNum).FileSequenceNumber(seqNum).Build()
 
 	manBuf := &bytes.Buffer{}
 	mfDel, err := harness.WriteDeleteManifest(mDelURI, manBuf, 2, spec, schema, snapID, seqNum, []iceberg.ManifestEntry{delEntry})

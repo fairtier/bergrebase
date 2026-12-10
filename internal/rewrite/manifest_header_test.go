@@ -52,12 +52,12 @@ func buildManifestList(t *testing.T, c manifestListCase) ([]byte, []iceberg.Mani
 	t.Helper()
 	files := make([]iceberg.ManifestFile, 0, 2)
 	for i, p := range []string{"s3://old/t/metadata/m1.avro", "s3://old/t/metadata/m2.avro"} {
-		b := iceberg.NewManifestFile(c.version, p, int64(1000+i), 0, c.snapshotID).
+		b := iceberg.NewManifestBuilder(c.version, p, int64(1000+i), 0, c.snapshotID).
 			AddedFiles(int32(i + 1)).
 			AddedRows(int64(10 * (i + 1)))
 		if c.version >= 2 {
 			s := *c.seq
-			b = b.SequenceNum(s, s)
+			b = b.SequenceNumber(s, s)
 		}
 		files = append(files, b.Build())
 	}

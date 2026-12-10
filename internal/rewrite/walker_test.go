@@ -219,7 +219,7 @@ func TestEngine_RewriteTable_LiveEndToEnd_V2(t *testing.T) {
 
 	// Rewritten manifest must reference the new data file URI.
 	rewrittenManifestRaw := store.puts["s3://new/iceberg/db/orders/metadata/m1.avro"]
-	mfList := iceberg.NewManifestFile(2, "s3://new/iceberg/db/orders/metadata/m1.avro", int64(len(rewrittenManifestRaw)), 0, 100).Build()
+	mfList := iceberg.NewManifestBuilder(2, "s3://new/iceberg/db/orders/metadata/m1.avro", int64(len(rewrittenManifestRaw)), 0, 100).Build()
 	entries, err := iceberg.ReadManifest(mfList, bytes.NewReader(rewrittenManifestRaw), false)
 	if err != nil {
 		t.Fatalf("read rewritten manifest: %v", err)

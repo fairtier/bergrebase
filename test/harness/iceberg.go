@@ -36,8 +36,8 @@ func WriteDeleteManifest(filename string, out io.Writer, version int, spec icebe
 	if err != nil {
 		return nil, err
 	}
-	return iceberg.NewManifestFile(mf.Version(), mf.FilePath(), mf.Length(), mf.PartitionSpecID(), mf.SnapshotID()).
-		SequenceNum(seqNum, seqNum).
+	return iceberg.NewManifestBuilder(mf.Version(), mf.FilePath(), mf.Length(), mf.PartitionSpecID(), mf.SnapshotID()).
+		SequenceNumber(seqNum, seqNum).
 		Content(iceberg.ManifestContentDeletes).
 		AddedFiles(mf.AddedDataFiles()).
 		AddedRows(mf.AddedRows()).
@@ -73,8 +73,8 @@ func (cw *countingWriter) Write(p []byte) (int, error) {
 // pre-set, otherwise the writer rejects with "found unassigned sequence
 // number for a manifest from snapshot X != Y".
 func CarryForwardManifest(mf iceberg.ManifestFile, seqNum int64) iceberg.ManifestFile {
-	b := iceberg.NewManifestFile(mf.Version(), mf.FilePath(), mf.Length(), mf.PartitionSpecID(), mf.SnapshotID()).
-		SequenceNum(seqNum, seqNum).
+	b := iceberg.NewManifestBuilder(mf.Version(), mf.FilePath(), mf.Length(), mf.PartitionSpecID(), mf.SnapshotID()).
+		SequenceNumber(seqNum, seqNum).
 		Content(mf.ManifestContent()).
 		AddedFiles(mf.AddedDataFiles()).
 		AddedRows(mf.AddedRows()).
