@@ -31,6 +31,6 @@ exposes:
 - Job `Succeeded > 0` → rewrite complete.
 - Job `Failed > 0` (with `Failed` condition `True`) → rewrite failed.
 
-`bergrb` exits non-zero on any per-table failure unless `--keep-going`
-is passed; in either case the structured JSON logs on stderr name the
-failing table.
+`bergrb` exits non-zero on any per-table failure, and when its final check finds
+a table that is not at the target. `--keep-going` only makes it try the remaining
+tables first. The structured JSON logs on stderr name the tables.

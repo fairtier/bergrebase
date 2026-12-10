@@ -242,6 +242,91 @@ func TestClient_ListNamespaces_SinglePartParent(t *testing.T) {
 	}
 }
 
+// pagedServer serves one listing in pages. next maps the pageToken a request
+// carries to the token its response hands out; a token missing from it gets a
+// 500. Each page holds one entry, named after the token that asked for it.
+func pagedServer(t *testing.T, next map[string]string) *Client {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/config") {
+			_, _ = w.Write([]byte(`{}`))
+			return
+		}
+		asked := r.URL.Query().Get("pageToken")
+		token, ok := next[asked]
+		if !ok {
+			http.Error(w, "page store down", http.StatusInternalServerError)
+			return
+		}
+		// Every page of a nested listing has to name the parent again.
+		ns := []string{"p" + asked}
+		if parent := r.URL.Query().Get("parent"); parent != "" {
+			ns = append(strings.Split(parent, "\x1f"), ns...)
+		}
+		resp := map[string]any{"next-page-token": token}
+		if token == "" {
+			resp["next-page-token"] = nil
+		}
+		if strings.HasSuffix(r.URL.Path, "/namespaces") {
+			resp["namespaces"] = [][]string{ns}
+		} else {
+			resp["identifiers"] = []map[string]any{{"namespace": []string{"db"}, "name": "p" + asked}}
+		}
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	t.Cleanup(srv.Close)
+	return New(Config{URI: srv.URL})
+}
+
+// A catalog may page a listing nobody asked it to page. Each listing has to come
+// back whole or as an error: a short one makes bergrb leave tables behind.
+func TestClient_ListingsReadEveryPage(t *testing.T) {
+	ctx := context.Background()
+	identifiers := func(ids []catalog.Identifier, err error) ([]string, error) {
+		var names []string
+		for _, id := range ids {
+			names = append(names, id.Name)
+		}
+		return names, err
+	}
+	namespaces := func(nss []catalog.Namespace, err error) ([]string, error) {
+		var names []string
+		for _, ns := range nss {
+			names = append(names, strings.Join(ns, "."))
+		}
+		return names, err
+	}
+	listings := map[string]struct {
+		list   func(c *Client) ([]string, error)
+		prefix string
+	}{
+		"tables":            {func(c *Client) ([]string, error) { return identifiers(c.ListTables(ctx, []string{"db"})) }, ""},
+		"views":             {func(c *Client) ([]string, error) { return identifiers(c.ListViews(ctx, []string{"db"})) }, ""},
+		"namespaces":        {func(c *Client) ([]string, error) { return namespaces(c.ListNamespaces(ctx, nil)) }, ""},
+		"nested namespaces": {func(c *Client) ([]string, error) { return namespaces(c.ListNamespaces(ctx, []string{"a", "b"})) }, "a.b."},
+	}
+	for name, l := range listings {
+		t.Run(name, func(t *testing.T) {
+			got, err := l.list(pagedServer(t, map[string]string{"": "2&x=/+", "2&x=/+": "3", "3": ""}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := []string{l.prefix + "p", l.prefix + "p2&x=/+", l.prefix + "p3"}; !sliceEq(got, want) {
+				t.Errorf("got %v, want %v", got, want)
+			}
+			for what, next := range map[string]map[string]string{
+				"page 2":   {"": "2"},                     // the second page fails
+				"repeated": {"": "2", "2": "3", "3": "2"}, // the tokens go in a circle
+			} {
+				got, err := l.list(pagedServer(t, next))
+				if err == nil || !strings.Contains(err.Error(), what) || len(got) != 0 {
+					t.Errorf("%s: got %v, %v; want no entries and an error", what, got, err)
+				}
+			}
+		})
+	}
+}
+
 func TestClient_SwapMetadataLocation_HappyPath(t *testing.T) {
 	f := newFakeServer(t)
 	// Force the legacy drop+register path: the atomic-vs-fallback flow

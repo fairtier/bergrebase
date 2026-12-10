@@ -9,7 +9,7 @@ practice. Pick by what you're trying to do:
 | Switch catalogs (Lakekeeper ↔ Polaris) with data staying put | [§2](#2-catalog-swap-same-bucket--no-bergrebase-needed) | **no**             |
 | Switch catalogs *and* move bytes                             | [§3](#3-catalog-swap--new-bucket)                       | yes                |
 | Make a separate copy of a catalog (DR, staging, rehearsal)   | [§4](#4-disaster-recovery--staging-clone)               | yes                |
-| Move a whole Lakekeeper warehouse to another storage provider | [§5](#5-new-storage-provider)                          | yes, unless the bucket name stays |
+| Move a whole Lakekeeper warehouse to another storage provider | [§5](#5-new-storage-provider)                          | yes                |
 
 These are runbooks. For *why* the steps work see
 [`design.md`](./design.md); for the engine's known limits see
@@ -123,6 +123,10 @@ bergrb \
 Re-running with the same flags is a no-op for tables already rebased
 (idempotent on the prefix check), so SIGKILL recovery is "run it
 again."
+
+After the last table `bergrb` lists the selected tables again and exits non-zero
+if one is missing or not at the target. It can only check what the catalog shows
+its identity. Views are not moved: it warns with their names.
 
 ### Lakekeeper variant
 
@@ -429,21 +433,25 @@ with two separate S3-compatible servers, stops the old one, and then reads and
 writes every table. It has not been run against a commercial provider; rehearse
 on a copy first ([§4](#4-disaster-recovery--staging-clone)).
 
-### If the bucket name can stay the same
-
-Bucket names are unique per provider or account, not across all of them, so the
-new provider may let you use the old name. Then every URI stays right, and the
-move is: pause writers, copy, do step 6 below, resume. No SQL and no `bergrb`.
-`TestRealWriters_NewProviderSameBucketName` covers it.
+**The new bucket needs a new name**, even if the new provider would let you
+reuse the old one. With the same name every URI looks right, so nothing can
+tell a moved file from one that was left behind: a writer that still holds the
+old provider's address commits successfully, its files land at the old provider,
+and the rows are gone when that is. With a new name `bergrb` finds such a commit
+([late writes](#late-writes)). `TestRealWriters_NewProviderSameBucketName` shows
+the loss.
 
 ### Procedure
 
 1. **Dry run**, with the command of step 7 plus `--dry-run --keep-going`. It
-   must exit 0. It names every table `bergrb` refuses; deal with those first
-   ([below](#tables-bergrb-refuses)).
+   must exit 0. It names every table `bergrb` refuses, which you convert after
+   step 2 ([below](#tables-bergrb-refuses)), and every view, which `bergrb` does
+   not move: keep their SQL to create them again.
 
 2. **Stop every writer**, not only new jobs. A process that has a table open
    must exit: see [late writes](#late-writes). Leave them stopped until step 10.
+   Now convert the tables that step 1 refused, and repeat the dry run until it
+   exits 0.
 
 3. **Dump Lakekeeper's database.** This is the way back.
 
@@ -525,7 +533,9 @@ move is: pause writers, copy, do step 6 below, resume. No SQL and no `bergrb`.
 
    Add `--source-path-style` / `--target-path-style` if the provider needs it.
    `bergrb` moves the tables the catalog lists for its identity, so use one that
-   sees all of them. It does not move Iceberg views.
+   sees all of them. At the end it lists the tables again, and it exits non-zero
+   if one is not at the target. It does not move Iceberg views; it warns with
+   their names, or says that the catalog would not list them.
 
 8. **Run the same command again.** It must exit 0 and say that every table is
    already migrated. Then look for what is left in the catalog:
@@ -534,8 +544,9 @@ move is: pause writers, copy, do step 6 below, resume. No SQL and no `bergrb`.
    pg_dump "$LAKEKEEPER_DB" | grep -F 's3://old-bucket/'
    ```
 
-   It must print nothing. What it can print is a table `bergrb` was not shown, a
-   view, or a dropped table that Lakekeeper still keeps for undelete.
+   It must print nothing. What it can print is a table the catalog hides from
+   `bergrb`'s identity, which `bergrb` cannot know about, a view, or a dropped
+   table that Lakekeeper still keeps for undelete.
 
 9. **Take the old storage away without deleting it**: disable its credentials in
    a way you can undo, because going back needs them.
@@ -569,14 +580,21 @@ continue at step 5.
 
 | A writer commits... | Result |
 |---|---|
-| after the copy, before step 5 | Succeeds in the old bucket. `bergrb` reports the missing files; copy them and run it again. |
+| after the copy, before step 5 | Succeeds in the old bucket. `bergrb` reports the missing files; copy them and run it again. Going back loses that write, because the dump is older. |
 | after step 6, to a table `bergrb` has not moved | Refused by Lakekeeper. Nothing is lost. |
 | after `bergrb` moved the table, having opened it before step 5 | **Accepted, and the table now points at the old bucket.** It reads normally until the old storage is gone. Step 8 finds it. Go back and start again at step 5; that write is lost. |
 
 #### Tables `bergrb` refuses
 
 Today these are V3 tables with deletion vectors. Moving without them leaves them
-registered in a bucket the warehouse no longer uses, so convert them before
-step 2: `CREATE TABLE copy AS SELECT * FROM original` creates a V2 table in
-DuckDB, and it loses the snapshot history. Drop the original and repeat the dry
-run.
+registered in a bucket the warehouse no longer uses, so convert them, **after
+step 2 and before step 3**. While a writer is running, rows it commits between
+the copy and the drop are lost.
+
+1. `CREATE TABLE copy AS SELECT * FROM original` creates a V2 table in DuckDB. It
+   has the rows and columns only: the snapshot history, partitioning, sort order
+   and table properties are not carried over.
+2. Compare the row counts of the two tables.
+3. Drop the original, and repeat the dry run.
+
+Whatever uses the table has to be given the new name.

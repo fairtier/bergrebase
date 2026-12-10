@@ -411,6 +411,39 @@ func (s *Stack) RegisterTable(ctx context.Context, t *testing.T, ns []string, na
 	}
 }
 
+// CatalogRequest sends one request to the catalog, path being what follows
+// /v1/{prefix}/, and returns the body. Any status from 300 up fails the test.
+func (s *Stack) CatalogRequest(ctx context.Context, t *testing.T, method, path string, body any) []byte {
+	t.Helper()
+	prefix, err := s.warehousePrefix(ctx)
+	if err != nil {
+		t.Fatalf("warehouse prefix: %v", err)
+	}
+	var reqBody io.Reader = http.NoBody
+	if body != nil {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			t.Fatalf("%s %s: %v", method, path, err)
+		}
+		reqBody = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, fmt.Sprintf("%s/v1/%s/%s", s.Lakekeeper.BaseURI, prefix, path), reqBody)
+	if err != nil {
+		t.Fatalf("%s %s: %v", method, path, err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("%s %s: %v", method, path, err)
+	}
+	out, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		t.Fatalf("%s %s: %d %s", method, path, resp.StatusCode, out)
+	}
+	return out
+}
+
 // warehousePrefix is the per-warehouse path segment Iceberg REST
 // requires between /v1/ and /namespaces/. Lakekeeper returns it in
 // `defaults.prefix` from /v1/config?warehouse=<name>.

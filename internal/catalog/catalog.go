@@ -44,6 +44,9 @@ type Table struct {
 // Implementations should be safe to call from a single goroutine; the
 // rewriter does not invoke them concurrently per table.
 type Catalog interface {
+	// The listings are complete or an error: a caller treats what it gets as
+	// everything there is to move.
+
 	// ListNamespaces returns the immediate child namespaces of parent. A
 	// nil or empty parent lists top-level namespaces. Callers walk
 	// recursively (BFS/DFS) to enumerate every namespace in a warehouse;
@@ -52,6 +55,11 @@ type Catalog interface {
 
 	// ListTables returns table identifiers within a namespace.
 	ListTables(ctx context.Context, ns Namespace) ([]Identifier, error)
+
+	// ListViews returns view identifiers within a namespace. The rewriter does
+	// not move views; it lists them to say so. A catalog without views may
+	// return an error.
+	ListViews(ctx context.Context, ns Namespace) ([]Identifier, error)
 
 	// LoadTable returns the current pointer state for a table.
 	LoadTable(ctx context.Context, id Identifier) (*Table, error)

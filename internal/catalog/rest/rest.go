@@ -8,6 +8,7 @@
 //
 //   - GET    /v1/{prefix}/namespaces                                (ListNamespaces; ?parent=ns for nested)
 //   - GET    /v1/{prefix}/namespaces/{ns}/tables                    (ListTables)
+//   - GET    /v1/{prefix}/namespaces/{ns}/views                     (ListViews)
 //   - GET    /v1/{prefix}/namespaces/{ns}/tables/{table}            (LoadTable)
 //   - DELETE /v1/{prefix}/namespaces/{ns}/tables/{table}            (DropTable)
 //   - POST   /v1/{prefix}/namespaces/{ns}/register?overwrite=true   (atomic where honoured; auto-detected)
@@ -311,42 +312,82 @@ func (c *Client) ListNamespaces(ctx context.Context, parent catalog.Namespace) (
 		q.Set("parent", joinNamespace(parent))
 		u.RawQuery = q.Encode()
 	}
-	type listResponse struct {
-		Namespaces []catalog.Namespace `json:"namespaces"`
-	}
-	var resp listResponse
-	if err := c.do(ctx, http.MethodGet, u, nil, &resp); err != nil {
+	list, err := c.listPages(ctx, u)
+	if err != nil {
 		return nil, fmt.Errorf("rest: list namespaces under %q: %w",
 			strings.Join(parent, "."), err)
 	}
-	return resp.Namespaces, nil
+	return list.Namespaces, nil
 }
 
 // ListTables returns table identifiers within a namespace.
 func (c *Client) ListTables(ctx context.Context, ns catalog.Namespace) ([]catalog.Identifier, error) {
+	return c.listIdentifiers(ctx, ns, "tables")
+}
+
+// ListViews returns view identifiers within a namespace. Views are optional in
+// the REST spec, so a catalog may answer with an error for every namespace.
+func (c *Client) ListViews(ctx context.Context, ns catalog.Namespace) ([]catalog.Identifier, error) {
+	return c.listIdentifiers(ctx, ns, "views")
+}
+
+// listIdentifiers lists what a namespace holds of kind, "tables" or "views".
+func (c *Client) listIdentifiers(ctx context.Context, ns catalog.Namespace, kind string) ([]catalog.Identifier, error) {
 	if err := c.init(ctx); err != nil {
 		return nil, err
 	}
-	u, err := c.v1Path("namespaces", joinNamespace(ns), "tables")
+	u, err := c.v1Path("namespaces", joinNamespace(ns), kind)
 	if err != nil {
-		return nil, fmt.Errorf("rest: list tables in %s: %w", strings.Join(ns, "."), err)
+		return nil, fmt.Errorf("rest: list %s in %s: %w", kind, strings.Join(ns, "."), err)
 	}
-	type entry struct {
-		Namespace catalog.Namespace `json:"namespace"`
-		Name      string            `json:"name"`
+	list, err := c.listPages(ctx, u)
+	if err != nil {
+		return nil, fmt.Errorf("rest: list %s in %s: %w", kind, strings.Join(ns, "."), err)
 	}
-	type listResponse struct {
-		Identifiers []entry `json:"identifiers"`
-	}
-	var resp listResponse
-	if err := c.do(ctx, http.MethodGet, u, nil, &resp); err != nil {
-		return nil, fmt.Errorf("rest: list tables in %s: %w", strings.Join(ns, "."), err)
-	}
-	out := make([]catalog.Identifier, 0, len(resp.Identifiers))
-	for _, e := range resp.Identifiers {
+	out := make([]catalog.Identifier, 0, len(list.Identifiers))
+	for _, e := range list.Identifiers {
 		out = append(out, catalog.Identifier{Namespace: e.Namespace, Name: e.Name})
 	}
 	return out, nil
+}
+
+// listPage is one page of any listing. A response fills Namespaces or
+// Identifiers, depending on the endpoint.
+type listPage struct {
+	Namespaces  []catalog.Namespace `json:"namespaces"`
+	Identifiers []struct {
+		Namespace catalog.Namespace `json:"namespace"`
+		Name      string            `json:"name"`
+	} `json:"identifiers"`
+	NextPageToken string `json:"next-page-token"`
+}
+
+// listPages reads every page of the listing at u. A catalog may split a listing
+// without being asked to: Lakekeeper v0.12.4 returns 1000 entries at a time. A
+// listing that cannot be read to its end is an error, never a shorter list,
+// because the caller takes it for everything there is to move.
+func (c *Client) listPages(ctx context.Context, u *url.URL) (listPage, error) {
+	var all listPage
+	q := u.Query()
+	seen := map[string]bool{}
+	for {
+		var page listPage
+		if err := c.do(ctx, http.MethodGet, u, nil, &page); err != nil {
+			return listPage{}, fmt.Errorf("page %d: %w", len(seen)+1, err)
+		}
+		all.Namespaces = append(all.Namespaces, page.Namespaces...)
+		all.Identifiers = append(all.Identifiers, page.Identifiers...)
+		token := page.NextPageToken
+		if token == "" {
+			return all, nil
+		}
+		if seen[token] {
+			return listPage{}, fmt.Errorf("page %d: the catalog repeated next-page-token %q", len(seen)+1, token)
+		}
+		seen[token] = true
+		q.Set("pageToken", token)
+		u.RawQuery = q.Encode()
+	}
 }
 
 // LoadTable returns the current pointer state for a table.

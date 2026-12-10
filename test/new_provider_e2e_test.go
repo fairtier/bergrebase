@@ -5,10 +5,12 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/fairtier/bergrebase/test/harness"
 )
@@ -453,9 +455,10 @@ func TestRealWriters_NewProviderUnsupportedTable(t *testing.T) {
 	compareAll(t, pre, captureAll(ctx, t, p.Stack, duck, nil, want))
 }
 
-// TestRealWriters_NewProviderSameBucketName is the short way: with the old
-// bucket's name on the new provider every URI stays right, so the copy and one
-// API call are the whole move.
+// TestRealWriters_NewProviderSameBucketName is why the recipe wants a new bucket
+// name. With the old name every URI stays right, so a writer that still holds
+// the old provider's address commits a table whose files are not where the
+// catalog looks, and no URI shows it.
 func TestRealWriters_NewProviderSameBucketName(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping testcontainers test in short mode")
@@ -464,15 +467,78 @@ func TestRealWriters_NewProviderSameBucketName(t *testing.T) {
 	ctx := context.Background()
 	p := harness.StartProviders(ctx, t, "workspace-old")
 	want := duckTables(t, p, duck)
-	pre := captureAll(ctx, t, p.Stack, duck, &py, want)
 	p.CopyAll(ctx, t, false)
+	late := py.OpenWriter(t, p.Stack, "duck", "part", 6001, 6011)
 	if code, body := p.SwitchEndpoint(ctx, t, p.New); code != http.StatusOK {
 		t.Fatalf("switch endpoint and credentials: %d %s", code, body)
 	}
-	p.Old.ShutDown(ctx, t)
-	compareAll(t, pre, captureAll(ctx, t, p.Stack, duck, &py, want))
-	duck.Exec(t, p.Stack, "INSERT INTO lk.duck.inserts "+realRows(5001, 5011))
-	if n := duck.QueryInt64(t, p.Stack, "SELECT count(*) FROM lk.duck.inserts"); n != 1110 {
-		t.Errorf("%d rows after writing on the new provider, want 1110", n)
+	if err := late(); err != nil {
+		t.Fatalf("late commit: %v; if catalogs now refuse it, the recipe can allow the old name", err)
+	}
+	if p.CopyAll(ctx, t, true) == 0 {
+		t.Fatal("the late commit left no file at the old provider only; the recipe can allow the old name")
+	}
+	// Only now, with what was missing copied, is the commit readable.
+	part := tableRef{"duck", "part"}
+	if n := duck.QueryInt64(t, p.Stack, fmt.Sprintf("SELECT count(*) FROM lk.%s", part)); n != want[part]+10 {
+		t.Errorf("%d rows, want %d", n, want[part]+10)
+	}
+}
+
+// TestNewProvider_MoreThanOnePage has more tables, and more nested namespaces,
+// than Lakekeeper lists in one response. bergrb used to move the first 1000 and
+// report success. A view is in the warehouse too, which bergrb has to name.
+func TestNewProvider_MoreThanOnePage(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping testcontainers test in short mode")
+	}
+	const n = 1010
+	ctx := context.Background()
+	p := harness.StartProviders(ctx, t, newBucket)
+	schema := map[string]any{"type": "struct", "fields": []any{
+		map[string]any{"id": 1, "name": "id", "type": "long", "required": false},
+	}}
+	createTable := func(ns, name string) {
+		p.CatalogRequest(ctx, t, http.MethodPost, "namespaces/"+url.PathEscape(ns)+"/tables", map[string]any{"name": name, "schema": schema})
+	}
+	p.CreateNamespace(ctx, t, []string{"many"})
+	p.CreateNamespace(ctx, t, []string{"parent"})
+	for i := range n {
+		createTable("many", fmt.Sprintf("t%04d", i))
+		p.CreateNamespace(ctx, t, []string{"parent", fmt.Sprintf("n%04d", i)})
+	}
+	// Whichever end the catalog lists first, one of these is on the second page.
+	createTable("parent\x1fn0000", "first")
+	createTable(fmt.Sprintf("parent\x1fn%04d", n-1), "last")
+	p.CatalogRequest(ctx, t, http.MethodPost, "namespaces/many/views", map[string]any{
+		"name": "report", "schema": schema, "properties": map[string]string{},
+		"view-version": map[string]any{
+			"version-id": 1, "timestamp-ms": time.Now().UnixMilli(), "schema-id": 0,
+			"summary": map[string]string{}, "default-namespace": []string{"many"},
+			"representations": []any{map[string]string{"type": "sql", "sql": "SELECT 1 AS id", "dialect": "duckdb"}},
+		},
+	})
+	for _, path := range []string{"namespaces/many/tables", "namespaces?parent=parent"} {
+		if body := p.CatalogRequest(ctx, t, http.MethodGet, path, nil); !strings.Contains(string(body), `"next-page-token":"`) {
+			t.Fatalf("%s fits one page; this test needs more entries", path)
+		}
+	}
+
+	p.CopyAll(ctx, t, false)
+	switchProvider(ctx, t, p)
+	run := p.Move(t)
+	if run.ExitCode != 0 {
+		t.Fatalf("bergrb: exit %d\n%s", run.ExitCode, tail(run.Log))
+	}
+	if moved := strings.Count(run.Log, `"msg":"table migrated"`); moved != n+2 {
+		t.Errorf("bergrb moved %d tables, want %d", moved, n+2)
+	}
+	if !strings.Contains(run.Log, `"count":1,"views":["many.report"]`) {
+		t.Errorf("bergrb did not name the view it left:\n%s", tail(run.Log))
+	}
+	for _, line := range strings.Split(p.DumpCatalog(ctx, t), "\n") {
+		if strings.Contains(line, "s3://workspace-old/") && !strings.Contains(line, "report") {
+			t.Errorf("still at the old provider: %.300s", line)
+		}
 	}
 }
