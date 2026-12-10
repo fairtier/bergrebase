@@ -13,11 +13,13 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/smithy-go"
 	"github.com/testcontainers/testcontainers-go/modules/minio"
 
 	bergstorage "github.com/fairtier/bergrebase/internal/storage"
@@ -118,11 +120,27 @@ func (m *MinIO) createBuckets(ctx context.Context) error {
 		return err
 	}
 	for _, b := range []string{m.SourceBucket, m.TargetBucket} {
-		if _, err := cli.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String(b)}); err != nil {
+		if err := createBucketWhenReady(ctx, cli, b); err != nil {
 			return fmt.Errorf("create bucket %s: %w", b, err)
 		}
 	}
 	return nil
+}
+
+// createBucketWhenReady waits out the server's start-up. The container's health
+// check passes before the object layer is up, and until then the server answers
+// 503 XMinioServerNotInitialized. The SDK's own three attempts span well under a
+// second, which is not always long enough on a busy runner.
+func createBucketWhenReady(ctx context.Context, cli *s3.Client, bucket string) error {
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		_, err := cli.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String(bucket)})
+		var apiErr smithy.APIError
+		if err == nil || !errors.As(err, &apiErr) || apiErr.ErrorCode() != "XMinioServerNotInitialized" || time.Now().After(deadline) {
+			return err
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
 }
 
 func (m *MinIO) s3Client(ctx context.Context) (*s3.Client, error) {
