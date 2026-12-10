@@ -269,13 +269,27 @@ func isAlreadyExists(err error) bool {
 	return false
 }
 
-// isBadRequest reports whether err is an HTTP 400 rejection. Used by
-// the swap probe: a server that doesn't know the `overwrite` query
-// parameter may reject it with 400 rather than ignoring it, in which
-// case the drop+register fallback still works.
-func isBadRequest(err error) bool {
+// rejectsOverwrite reports whether err is an HTTP 400 that names `overwrite`:
+// a server that does not know the parameter and refuses it instead of ignoring
+// it, so drop+register still works.
+//
+// Any other 400 is about the new location, and the fallback must not run. With
+// a Lakekeeper warehouse already on the new bucket, register answers 400 when
+// it cannot read the file there (the endpoint or credentials are still the old
+// ones), and it refuses the old location too. Drop, register and rollback then
+// all "work" as designed and leave the table unregistered.
+//
+// quoted are names the server may repeat in its message, which do not count.
+func rejectsOverwrite(err error, quoted ...string) bool {
 	var herr *httpError
-	return errors.As(err, &herr) && herr.Status == http.StatusBadRequest
+	if !errors.As(err, &herr) || herr.Status != http.StatusBadRequest {
+		return false
+	}
+	body := herr.Body
+	for _, q := range quoted {
+		body = strings.ReplaceAll(body, q, "") //nolint:forbidigo // an error message, not a URI
+	}
+	return strings.Contains(strings.ToLower(body), "overwrite")
 }
 
 // ListNamespaces returns the immediate child namespaces of parent. A nil
@@ -428,15 +442,13 @@ func (c *Client) SwapMetadataLocation(ctx context.Context, id catalog.Identifier
 			// drop+register for this swap.
 			c.swapMode.Store(swapModeDropRegister)
 			return c.swapByDropRegister(ctx, id, oldLocation, newLocation)
-		case isBadRequest(err):
-			// Some servers reject the unknown `overwrite` query
-			// parameter with 400 instead of ignoring it. Fall back for
-			// this swap, but don't cache the mode: a 400 can also mean a
-			// genuinely malformed request, and if the fallback register
-			// fails the same way it rolls back and surfaces the error.
+		case rejectsOverwrite(err, newLocation, id.Name):
+			// Fall back for this swap, but don't cache the mode: one
+			// message is thinner evidence than a 409.
 			return c.swapByDropRegister(ctx, id, oldLocation, newLocation)
 		default:
-			// Real failure (auth, transport, malformed metadata). Leave
+			// Real failure (auth, transport, a location the catalog
+			// cannot read or does not accept). Leave
 			// swapMode at unknown so the next swap can retry detection
 			// against a transient blip. Catalog is unchanged because the
 			// atomic call is the only write we attempted.
