@@ -76,7 +76,9 @@ The `TestRealWriters_NewProvider*` tests run two S3 servers with their own
 addresses and credentials. DuckDB and pyiceberg read and write there with the
 temporary credentials Lakekeeper vends; every other test uses static keys. They
 need container IPs that the host can reach, so they run on Linux only. Objects
-are copied by the test itself, not by `rclone`.
+are copied by the test itself, not by `rclone`. `TestNewProvider_MoreThanOnePage`
+uses the same setup with more tables and namespaces than Lakekeeper lists in one
+response.
 
 The diagram below is the hand-built-fixture flow; for real-writer tests the
 writer and the reader sit on either side of the same catalog.
@@ -156,7 +158,7 @@ message** (refusal must name the unsupported feature: "Puffin" and
 | `TestRealWriters_NewProviderKilled`      | DuckDB                   | `bergrb` killed at many points and run again                                                             |
 | `TestRealWriters_NewProviderLateWrites`  | DuckDB, pyiceberg        | commits after the copy, after the switch and after `bergrb`: what is refused, what is reported, how to recover |
 | `TestRealWriters_NewProviderUnsupportedTable` | DuckDB (V3)         | the dry run names the table; restoring the Lakekeeper database undoes a whole move                       |
-| `TestRealWriters_NewProviderSameBucketName` | DuckDB, pyiceberg     | same bucket name at the new provider: copy plus one API call, no `bergrb`                                |
+| `TestRealWriters_NewProviderSameBucketName` | DuckDB, pyiceberg     | same bucket name at the new provider: a late commit is accepted and its files exist only at the old one   |
 | `TestRealWriters_UpgradedTable`          | pyiceberg (v1 upgraded to v2) | `manifest_length` equals the object size in every list; a second migration works                     |
 | `TestRealWriters_IncompleteCopy`         | DuckDB                   | a re-run keeps failing while files are missing; swap-back and finishing the copy both recover            |
 | `TestRealWriters_ValidationSeesWholeCopy` | DuckDB                   | any one live data or delete file missing fails validation; so does a source re-copied over the rebase, whole or only its data directory |

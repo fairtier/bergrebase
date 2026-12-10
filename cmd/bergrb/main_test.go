@@ -1,7 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"log/slog"
 	"strings"
 	"testing"
 
@@ -156,6 +159,12 @@ type fakeCatalog struct {
 	children map[string][]catalog.Namespace
 	// tables maps a namespace key to its tables.
 	tables map[string][]catalog.Identifier
+	// views maps a namespace key to its views; viewsErr fails the listing.
+	views    map[string][]catalog.Identifier
+	viewsErr map[string]error
+	// locations maps a qualified table name to its metadata location. A table
+	// without one fails to load.
+	locations map[string]string
 }
 
 func nsKey(ns catalog.Namespace) string { return strings.Join(ns, ".") }
@@ -168,8 +177,16 @@ func (f *fakeCatalog) ListTables(_ context.Context, ns catalog.Namespace) ([]cat
 	return f.tables[nsKey(ns)], nil
 }
 
-func (f *fakeCatalog) LoadTable(_ context.Context, _ catalog.Identifier) (*catalog.Table, error) {
-	return nil, nil
+func (f *fakeCatalog) ListViews(_ context.Context, ns catalog.Namespace) ([]catalog.Identifier, error) {
+	return f.views[nsKey(ns)], f.viewsErr[nsKey(ns)]
+}
+
+func (f *fakeCatalog) LoadTable(_ context.Context, id catalog.Identifier) (*catalog.Table, error) {
+	loc, ok := f.locations[qualifiedName(id)]
+	if !ok {
+		return nil, errors.New("no such table")
+	}
+	return &catalog.Table{Identifier: id, MetadataLocation: loc}, nil
 }
 
 func (f *fakeCatalog) SwapMetadataLocation(_ context.Context, _ catalog.Identifier, _, _ string) error {
@@ -254,5 +271,87 @@ func TestSelectBatches_AllNamespaces(t *testing.T) {
 			t.Errorf("batch[%d] (%s): %d tables, want %d",
 				i, namespaceLabel(b.ns), len(b.tables), wantCounts[i])
 		}
+	}
+}
+
+// captureLog sends the default logger to a buffer for the length of a test.
+func captureLog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(old) })
+	return &buf
+}
+
+func TestCheckComplete(t *testing.T) {
+	id := func(name string) catalog.Identifier {
+		return catalog.Identifier{Namespace: []string{"db"}, Name: name}
+	}
+	const at, behind = "s3://new/x.metadata.json", "s3://old/x.metadata.json"
+	for name, tc := range map[string]struct {
+		listed    []catalog.Identifier
+		locations map[string]string
+		moved     []catalog.Identifier
+		names     string // the table an error has to name; "" means complete
+	}{
+		"everything moved": {
+			[]catalog.Identifier{id("a"), id("b")}, map[string]string{"db.a": at, "db.b": at}, []catalog.Identifier{id("a"), id("b")}, "",
+		},
+		"created at the target meanwhile": {
+			[]catalog.Identifier{id("a"), id("b")}, map[string]string{"db.a": at, "db.b": at}, []catalog.Identifier{id("a")}, "",
+		},
+		"never listed before": {
+			[]catalog.Identifier{id("a"), id("b")}, map[string]string{"db.a": at, "db.b": behind}, []catalog.Identifier{id("a")}, "db.b",
+		},
+		"swapped back after the move": {
+			[]catalog.Identifier{id("a")}, map[string]string{"db.a": behind}, []catalog.Identifier{id("a")}, "db.a",
+		},
+		"gone after the move": {
+			[]catalog.Identifier{id("a")}, map[string]string{"db.a": at}, []catalog.Identifier{id("a"), id("b")}, "db.b",
+		},
+		"cannot be loaded": {
+			[]catalog.Identifier{id("a")}, nil, []catalog.Identifier{id("a")}, "db.a",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			log := captureLog(t)
+			cat := &fakeCatalog{
+				children:  map[string][]catalog.Namespace{"": {{"db"}}},
+				tables:    map[string][]catalog.Identifier{"db": tc.listed},
+				locations: tc.locations,
+			}
+			err := checkComplete(context.Background(), cat, &config{allNamespaces: true, targetPrefix: "s3://new/"}, tc.moved)
+			if tc.names == "" {
+				if err != nil {
+					t.Fatalf("complete move refused: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), "1 tables") || !strings.Contains(log.String(), `"table":"`+tc.names+`"`) {
+				t.Fatalf("err = %v, want one table, %s\n%s", err, tc.names, log)
+			}
+		})
+	}
+}
+
+func TestWarnViews(t *testing.T) {
+	log := captureLog(t)
+	cat := &fakeCatalog{
+		views: map[string][]catalog.Identifier{
+			"a": {{Namespace: []string{"a"}, Name: "v1"}, {Namespace: []string{"a"}, Name: "v2"}},
+		},
+		viewsErr: map[string]error{"b": errors.New("404 no views here")},
+	}
+	warnViews(context.Background(), cat, []nsBatch{{ns: []string{"a"}}, {ns: []string{"b"}}, {ns: []string{"c"}}})
+	for _, want := range []string{`"count":2,"views":["a.v1","a.v2"]`, `"count":1,"namespaces":["b"]`, "404 no views here"} {
+		if !strings.Contains(log.String(), want) {
+			t.Errorf("log does not contain %s:\n%s", want, log)
+		}
+	}
+	log.Reset()
+	warnViews(context.Background(), cat, []nsBatch{{ns: []string{"c"}}})
+	if log.Len() != 0 {
+		t.Errorf("warned without views: %s", log)
 	}
 }

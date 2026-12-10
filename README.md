@@ -179,6 +179,10 @@ that *isn't* a path.
    position-delete file and refuse if a row still names the source, and refuse if any metadata, manifest-list or manifest URI reachable
    from the new `metadata.json` still names the source prefix (the sign of a
    source re-copied over the rewritten files). `--no-validate` skips this.
+9. **Check that nothing was left out.** After the last table, list the selected
+   tables again and exit non-zero, naming them, if any is not at the target or
+   has disappeared. Always on. It covers the tables the catalog shows to the
+   identity `bergrb` runs as.
 
 ### Footguns we avoid
 
@@ -247,7 +251,8 @@ caller's responsibility — bergrebase doesn't take catalog locks.
   there being no Go Puffin library; vendored locally, upstreaming in
   progress.
 - **Iceberg view migration** — separate metadata shape, not handled by
-  the table-rewrite path.
+  the table-rewrite path. `bergrb` warns with the names of the views it leaves
+  behind, or says that the catalog would not list them.
 
 ## Planned for v1.2
 

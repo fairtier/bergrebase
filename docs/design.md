@@ -244,6 +244,9 @@ For each table in scope:
        d. Read every live position-delete file; no file_path row may still
           start with the source prefix.
        e. (Not implemented) DuckDB SELECT count(*).
+  After the last table (not in a dry run):
+       a. List the selected tables again, every page. Each must load from the
+          target prefix, and each table moved must still be listed.
 ```
 
 ## Example operational pattern

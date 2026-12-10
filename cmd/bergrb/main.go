@@ -249,6 +249,7 @@ func run(ctx context.Context, cfg *config) error {
 		totalFailed  int
 		nsCount      int
 		multiSummary = cfg.allNamespaces
+		moved        []catalog.Identifier
 	)
 	for _, batch := range batches {
 		nsCount++
@@ -274,6 +275,7 @@ func run(ctx context.Context, cfg *config) error {
 				continue
 			}
 			nsOK++
+			moved = append(moved, id)
 			slog.Info("table migrated", "table", qualifiedName(id))
 		}
 		totalOK += nsOK
@@ -295,7 +297,84 @@ func run(ctx context.Context, cfg *config) error {
 			"failed", totalFailed,
 		)
 	}
-	return firstErr
+	if cfg.table == "" {
+		warnViews(ctx, cat, batches)
+	}
+	if cfg.dryRun {
+		return firstErr
+	}
+	return errors.Join(firstErr, checkComplete(ctx, cat, cfg, moved))
+}
+
+// warnViews names the views in batches' namespaces, which bergrb leaves at the
+// source, and the namespaces whose views the catalog would not list.
+func warnViews(ctx context.Context, cat catalog.Catalog, batches []nsBatch) {
+	var names, unknown []string
+	var firstErr error
+	for _, batch := range batches {
+		views, err := cat.ListViews(ctx, batch.ns)
+		if err != nil {
+			unknown = append(unknown, namespaceLabel(batch.ns))
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		for _, id := range views {
+			names = append(names, qualifiedName(id))
+		}
+	}
+	if len(names) > 0 {
+		slog.Warn("bergrb does not move views; these stay at the source and stop working when it is gone",
+			"count", len(names), "views", names)
+	}
+	if len(unknown) > 0 {
+		slog.Warn("could not list views; bergrb does not move views, so check these namespaces for them yourself",
+			"count", len(unknown), "namespaces", unknown, "first_err", firstErr)
+	}
+}
+
+// checkComplete lists the selected tables again after the move. Every one has to
+// be at the target, and every table this run moved has to be there still. It
+// catches a table the first listing left out, one created at the source
+// meanwhile, and one that was moved and then lost. It cannot see a table the
+// catalog hides from this identity.
+func checkComplete(ctx context.Context, cat catalog.Catalog, cfg *config, moved []catalog.Identifier) error {
+	batches, err := selectBatches(ctx, cat, cfg)
+	if err != nil {
+		return fmt.Errorf("final check: list tables again: %w", err)
+	}
+	key := func(id catalog.Identifier) string {
+		return strings.Join(id.Namespace, "\x1f") + "\x1f" + id.Name
+	}
+	listed := map[string]bool{}
+	bad := 0
+	for _, batch := range batches {
+		for _, id := range batch.tables {
+			listed[key(id)] = true
+			tbl, err := cat.LoadTable(ctx, id)
+			switch {
+			case err != nil:
+				slog.Error("final check: cannot load table", "table", qualifiedName(id), "err", err)
+				bad++
+			case !strings.HasPrefix(tbl.MetadataLocation, cfg.targetPrefix):
+				slog.Error("final check: table is not at the target",
+					"table", qualifiedName(id), "metadata_location", tbl.MetadataLocation)
+				bad++
+			}
+		}
+	}
+	for _, id := range moved {
+		if !listed[key(id)] {
+			slog.Error("final check: moved table is no longer in the catalog", "table", qualifiedName(id))
+			bad++
+		}
+	}
+	if bad > 0 {
+		return fmt.Errorf("final check: the move is incomplete: %d tables are missing or not at the target", bad)
+	}
+	slog.Info("final check passed: every listed table is at the target", "tables", len(listed))
+	return nil
 }
 
 // awsCredentials is one side's static credential triple.
