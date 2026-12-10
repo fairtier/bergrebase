@@ -146,14 +146,47 @@ func (c *Client) fetchConfig(ctx context.Context) (configResponse, error) {
 	return resp, nil
 }
 
-// v1Path joins v1 + prefix + segments into a request URL.
-func (c *Client) v1Path(segments ...string) *url.URL {
+// errUnsafePath is returned instead of sending a request whose path would not
+// be the one its segments spell out.
+var errUnsafePath = errors.New("unsafe path in a name from the catalog")
+
+// v1Path joins v1 + prefix + segments into a request URL. Segments are raw,
+// one path element each: v1Path escapes them.
+//
+// Namespace and table names and the prefix all come from the catalog, and
+// escaping leaves "." and ".." as they are, for JoinPath or a proxy to resolve:
+// a DELETE for a table named ".." would reach the namespace. An empty name
+// disappears to the same effect. Such a name cannot be addressed reliably over
+// REST, so it is refused.
+func (c *Client) v1Path(segments ...string) (*url.URL, error) {
 	parts := []string{"v1"}
 	if c.prefix != "" {
+		// The server supplies the prefix as a ready-made path.
+		prefix, err := url.PathUnescape(c.prefix)
+		if err != nil || hasDotElement(prefix) {
+			return nil, fmt.Errorf("%w: prefix %q", errUnsafePath, c.prefix)
+		}
 		parts = append(parts, c.prefix)
 	}
-	parts = append(parts, segments...)
-	return c.baseURI.JoinPath(parts...)
+	for _, segment := range segments {
+		if segment == "" || hasDotElement(segment) {
+			return nil, fmt.Errorf("%w: %q", errUnsafePath, segment)
+		}
+		parts = append(parts, url.PathEscape(segment))
+	}
+	return c.baseURI.JoinPath(parts...), nil
+}
+
+// hasDotElement reports whether any slash-separated element of p is "." or
+// "..". Slashes inside a name count: they are sent as %2F, which some servers
+// decode before resolving the path.
+func hasDotElement(p string) bool {
+	for element := range strings.SplitSeq(p, "/") {
+		if element == "." || element == ".." {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *Client) do(ctx context.Context, method string, u *url.URL, body, out any) error {
@@ -253,14 +286,15 @@ func (c *Client) ListNamespaces(ctx context.Context, parent catalog.Namespace) (
 	if err := c.init(ctx); err != nil {
 		return nil, err
 	}
-	u := c.v1Path("namespaces")
+	u, err := c.v1Path("namespaces")
+	if err != nil {
+		return nil, fmt.Errorf("rest: list namespaces: %w", err)
+	}
 	if len(parent) > 0 {
 		q := url.Values{}
 		// The parent query value uses the same U+001F separator the spec
-		// mandates for path segments; encodeNamespace already path-escapes,
-		// so go through the raw form and let url.Values escape it as a
-		// query value instead.
-		q.Set("parent", strings.Join(parent, "\x1f"))
+		// mandates for path segments; url.Values escapes it.
+		q.Set("parent", joinNamespace(parent))
 		u.RawQuery = q.Encode()
 	}
 	type listResponse struct {
@@ -279,7 +313,10 @@ func (c *Client) ListTables(ctx context.Context, ns catalog.Namespace) ([]catalo
 	if err := c.init(ctx); err != nil {
 		return nil, err
 	}
-	u := c.v1Path("namespaces", encodeNamespace(ns), "tables")
+	u, err := c.v1Path("namespaces", joinNamespace(ns), "tables")
+	if err != nil {
+		return nil, fmt.Errorf("rest: list tables in %s: %w", strings.Join(ns, "."), err)
+	}
 	type entry struct {
 		Namespace catalog.Namespace `json:"namespace"`
 		Name      string            `json:"name"`
@@ -303,7 +340,10 @@ func (c *Client) LoadTable(ctx context.Context, id catalog.Identifier) (*catalog
 	if err := c.init(ctx); err != nil {
 		return nil, err
 	}
-	u := c.v1Path("namespaces", encodeNamespace(id.Namespace), "tables", url.PathEscape(id.Name))
+	u, err := c.v1Path("namespaces", joinNamespace(id.Namespace), "tables", id.Name)
+	if err != nil {
+		return nil, fmt.Errorf("rest: load %s: %w", qualifiedName(id), err)
+	}
 	type loadResponse struct {
 		MetadataLocation string `json:"metadata-location"`
 		Metadata         struct {
@@ -442,7 +482,10 @@ func (c *Client) swapByDropRegister(ctx context.Context, id catalog.Identifier, 
 }
 
 func (c *Client) dropTable(ctx context.Context, id catalog.Identifier) error {
-	u := c.v1Path("namespaces", encodeNamespace(id.Namespace), "tables", url.PathEscape(id.Name))
+	u, err := c.v1Path("namespaces", joinNamespace(id.Namespace), "tables", id.Name)
+	if err != nil {
+		return err
+	}
 	q := url.Values{}
 	q.Set("purgeRequested", "false")
 	u.RawQuery = q.Encode()
@@ -450,7 +493,10 @@ func (c *Client) dropTable(ctx context.Context, id catalog.Identifier) error {
 }
 
 func (c *Client) registerTable(ctx context.Context, id catalog.Identifier, metadataLoc string, overwrite bool) error {
-	u := c.v1Path("namespaces", encodeNamespace(id.Namespace), "register")
+	u, err := c.v1Path("namespaces", joinNamespace(id.Namespace), "register")
+	if err != nil {
+		return err
+	}
 	if overwrite {
 		q := url.Values{}
 		q.Set("overwrite", "true")
@@ -471,11 +517,10 @@ func (c *Client) registerTable(ctx context.Context, id catalog.Identifier, metad
 	return c.do(ctx, http.MethodPost, u, body, nil)
 }
 
-// encodeNamespace URL-encodes a multi-part namespace per the REST spec:
-// elements are joined with the unit-separator U+001F.
-func encodeNamespace(ns catalog.Namespace) string {
-	const sep = "\x1f"
-	return url.PathEscape(strings.Join(ns, sep))
+// joinNamespace makes one path segment of a multi-part namespace per the REST
+// spec: elements are joined with the unit-separator U+001F. v1Path escapes it.
+func joinNamespace(ns catalog.Namespace) string {
+	return strings.Join(ns, "\x1f")
 }
 
 func qualifiedName(id catalog.Identifier) string {
