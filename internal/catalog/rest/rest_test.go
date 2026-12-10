@@ -570,6 +570,108 @@ func TestClient_LoadTable_PropagatesNotFound(t *testing.T) {
 	}
 }
 
+// TestClient_RefusesPathSteppingNames: path escaping leaves ".." alone and
+// joining a URL then resolves it, so a table named ".." would aim its DELETE
+// at the namespace. Names and the prefix come from the catalog, not from us.
+func TestClient_RefusesPathSteppingNames(t *testing.T) {
+	ctx := context.Background()
+	ns, tbl := catalog.Namespace{"db"}, "t"
+	for _, bad := range []string{"..", ".", "", "a/../..", "../x"} {
+		calls := map[string]func(c *Client) error{
+			"list": func(c *Client) error {
+				_, err := c.ListTables(ctx, catalog.Namespace{bad})
+				return err
+			},
+			"load/namespace": func(c *Client) error {
+				_, err := c.LoadTable(ctx, catalog.Identifier{Namespace: catalog.Namespace{bad}, Name: tbl})
+				return err
+			},
+			"load/table": func(c *Client) error {
+				_, err := c.LoadTable(ctx, catalog.Identifier{Namespace: ns, Name: bad})
+				return err
+			},
+			"drop/namespace": func(c *Client) error {
+				return c.dropTable(ctx, catalog.Identifier{Namespace: catalog.Namespace{bad}, Name: tbl})
+			},
+			"drop/table": func(c *Client) error {
+				return c.dropTable(ctx, catalog.Identifier{Namespace: ns, Name: bad})
+			},
+			"register/namespace": func(c *Client) error {
+				return c.registerTable(ctx, catalog.Identifier{Namespace: catalog.Namespace{bad}, Name: tbl}, "s3://b/m.json", false)
+			},
+		}
+		for name, call := range calls {
+			t.Run(name+"/"+bad, func(t *testing.T) {
+				var sent []string
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path != "/v1/config" {
+						sent = append(sent, r.Method+" "+r.URL.Path)
+					}
+					_, _ = io.WriteString(w, "{}")
+				}))
+				defer srv.Close()
+				if err := call(New(Config{URI: srv.URL}).mustInit(t)); err == nil || !strings.Contains(err.Error(), "unsafe path") {
+					t.Errorf("error = %v, want an unsafe path error", err)
+				}
+				if len(sent) != 0 {
+					t.Errorf("sent %v, want no request", sent)
+				}
+			})
+		}
+	}
+}
+
+func (c *Client) mustInit(t *testing.T) *Client {
+	t.Helper()
+	if err := c.init(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func TestClient_RefusesPathSteppingPrefix(t *testing.T) {
+	for _, prefix := range []string{"..", "ws/../..", "%2e%2e", "ws/%2E%2E/x", "%zz"} {
+		t.Run(prefix, func(t *testing.T) {
+			f := newFakeServer(t)
+			f.prefix = prefix
+			_, err := New(Config{URI: f.srv.URL}).ListNamespaces(context.Background(), nil)
+			if err == nil || !strings.Contains(err.Error(), "unsafe path") {
+				t.Errorf("error = %v, want an unsafe path error", err)
+			}
+		})
+	}
+}
+
+// Names that only look unusual must keep working, each as one path segment.
+func TestClient_EscapesOrdinaryNames(t *testing.T) {
+	for name, want := range map[string]string{
+		"a..b":        "a..b",
+		"...":         "...",
+		"a/b":         "a%2Fb",
+		"a b":         "a%20b",
+		"%2e%2e":      "%252e%252e",
+		"..\x1fchild": "..%1Fchild",
+	} {
+		var got string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/catalog/v1/config" {
+				_, _ = io.WriteString(w, `{"prefix":"projects/ws-001"}`)
+				return
+			}
+			got = r.URL.EscapedPath()
+			_, _ = io.WriteString(w, "{}")
+		}))
+		_, err := New(Config{URI: srv.URL + "/catalog"}).ListTables(context.Background(), catalog.Namespace{name})
+		srv.Close()
+		if err != nil {
+			t.Errorf("%q: %v", name, err)
+		}
+		if want := "/catalog/v1/projects/ws-001/namespaces/" + want + "/tables"; got != want {
+			t.Errorf("%q: path = %s, want %s", name, got, want)
+		}
+	}
+}
+
 func TestSwap_RejectsEmptyLocations(t *testing.T) {
 	c := New(Config{URI: "http://example"})
 	cases := []struct{ old, new string }{
