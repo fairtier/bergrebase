@@ -32,7 +32,8 @@ const validateHeadConcurrency = 16
 //  2. Find the snapshot that current-snapshot-id points at (or fall back
 //     to the last-listed snapshot for tables without a current pointer).
 //  3. Decode its manifest list and every manifest in it, asserting the
-//     same of each manifest URI and each entry's file path.
+//     same of each manifest URI and each entry's file path and
+//     referenced_data_file.
 //  4. HEAD every live (not DELETED) data and delete file on target and
 //     compare its size with the manifest's file_size_in_bytes — assert
 //     the bulk byte copy landed all of them whole. A tombstone says
@@ -117,9 +118,13 @@ func ValidateAfterSwap(ctx context.Context, target Storage, newLocation string, 
 				return fmt.Errorf("%w: manifest %s references %s under source prefix %q",
 					ErrValidationFailed, mf.FilePath(), uri, mapping.Source)
 			}
+			df := entry.DataFile()
+			if ref := df.ReferencedDataFile(); ref != nil && stale(mapping, *ref) {
+				return fmt.Errorf("%w: manifest %s: delete file %s references data file %s under source prefix %q",
+					ErrValidationFailed, mf.FilePath(), uri, *ref, mapping.Source)
+			}
 			if !seen[uri] {
 				seen[uri] = true
-				df := entry.DataFile()
 				live = append(live, liveFile{
 					uri:       uri,
 					size:      df.FileSizeBytes(),

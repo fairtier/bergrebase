@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"testing"
 
@@ -323,5 +324,24 @@ func TestValidateAfterSwap_SizeMismatch(t *testing.T) {
 	err := ValidateAfterSwap(context.Background(), st, meta, testMapping)
 	if !errors.Is(err, ErrValidationFailed) || !strings.Contains(err.Error(), "size 60") {
 		t.Fatalf("truncated object: err = %v", err)
+	}
+}
+
+// A delete entry that references a data file in the old bucket no longer applies
+// in readers that match by reference, and nothing else in validation sees it.
+func TestValidateAfterSwap_ReferencedDataFilePointsAtSource(t *testing.T) {
+	st := newMemStorage()
+	meta, live, bodies := fullTableFixture(t, st, nil)
+	maps.Copy(st.objects, bodies)
+	const delMan = "s3://new/t/metadata/del.avro"
+	for ref, wantErr := range map[string]bool{"s3://new/t/data/a.parquet": false, "s3://old/t/data/a.parquet": true} {
+		_, raw := writeTestManifest(t, 2, delMan, 900, iceberg.ManifestContentDeletes, []testEntry{
+			{status: iceberg.EntryStatusADDED, path: live[3], snapshot: 900, seq: 1, content: iceberg.EntryContentPosDeletes, ref: ref, size: int64(len(bodies[live[3]]))},
+		})
+		st.objects[delMan] = raw
+		err := ValidateAfterSwap(context.Background(), st, meta, testMapping)
+		if wantErr != (err != nil) || (wantErr && !strings.Contains(err.Error(), ref)) {
+			t.Errorf("reference %s: %v", ref, err)
+		}
 	}
 }

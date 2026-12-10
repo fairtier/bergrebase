@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"reflect"
 	"strconv"
+	"strings"
 
 	iceberg "github.com/apache/iceberg-go"
 )
@@ -30,9 +31,9 @@ import (
 //   - EntryContentPosDeletes (Parquet) → rewrite the Parquet body via
 //     RewritePositionDeleteFile (which mutates the file_path column
 //     inside the Parquet), then rewrite the manifest entry's file_path,
-//     referenced_data_file, the reserved file_path-column bounds
-//     (lower_bounds/upper_bounds for field id 2147483546 — engines use
-//     them to match delete files to data files), and file_size_in_bytes
+//     referenced_data_file, the file_path-column bounds (engines use
+//     them to match delete files to data files; see
+//     rewriteFilePathBounds), and file_size_in_bytes
 //     (the body re-encode can change the byte length; split_offsets and
 //     column_sizes describe the old layout and are cleared).
 //   - EntryContentPosDeletes (.puffin) → refuse with
@@ -141,11 +142,11 @@ func writeRewrittenManifest(ctx context.Context, src, target Storage, mf iceberg
 					ErrUnsupportedFeature, mf.FilePath(), i, df.FilePath())
 			}
 			if e.Status() == iceberg.EntryStatusDELETED {
-				changed, err := rewriteDataFileBoundsForField(df, reservedFieldIDFilePath, mapping)
-				if err != nil {
-					return nil, nil, fmt.Errorf("manifest %s entry %d: %w", mf.FilePath(), i, err)
+				if mapping.Matches(df.FilePath()) {
+					if _, err := rewriteFilePathBounds(df, mapping); err != nil {
+						return nil, nil, fmt.Errorf("manifest %s entry %d: %w", mf.FilePath(), i, err)
+					}
 				}
-				mutated = mutated || changed
 				break
 			}
 			// Rewrite the position-delete Parquet body: the file_path
@@ -576,14 +577,18 @@ func (cw *lengthCountingWriter) Write(p []byte) (int, error) {
 // which delete files apply to which data files.
 const reservedFieldIDFilePath = 2147483546
 
+// reservedFieldIDFile is the reserved id of the `_file` metadata column, which
+// also holds a data file's URI. DuckDB up to 1.5.6 files the file_path bounds
+// of its position deletes under this id by mistake.
+const reservedFieldIDFile = 2147483646
+
 // fixupPositionDeleteEntryStats aligns a position-delete manifest
 // entry's statistics with the rewritten Parquet body:
 //
-//   - lower_bounds/upper_bounds for the reserved file_path column hold
-//     absolute data-file URIs by spec — paths, not user data — so the
-//     strict prefix substitution applies to them. Left stale, engines
-//     never match the delete file against the moved data files and
-//     deleted rows silently resurrect.
+//   - lower_bounds/upper_bounds for the file-path columns hold absolute
+//     data-file URIs — paths, not user data. Left stale, engines never
+//     match the delete file against the moved data files and deleted
+//     rows silently resurrect. See rewriteFilePathBounds.
 //   - file_size_in_bytes must equal the re-encoded body's length, or
 //     readers look for the Parquet footer at the wrong offset.
 //   - split_offsets and column_sizes describe the original byte layout.
@@ -596,7 +601,7 @@ func fixupPositionDeleteEntryStats(df iceberg.DataFile, pd PositionDeleteRewrite
 	if pd.NewSize < 0 {
 		return false, nil
 	}
-	changed, err := rewriteDataFileBoundsForField(df, reservedFieldIDFilePath, mapping)
+	changed, err := rewriteFilePathBounds(df, mapping)
 	if err != nil {
 		return changed, err
 	}
@@ -616,14 +621,17 @@ func fixupPositionDeleteEntryStats(df iceberg.DataFile, pd PositionDeleteRewrite
 	return changed, nil
 }
 
-// rewriteDataFileBoundsForField applies mapping to the lower_bounds /
-// upper_bounds values of a single field id on df. Only values that
-// begin with mapping.Source are touched — bounds of every other column
-// are user data and must never be rewritten (design rule D4). Bounds
-// may be writer-truncated and then no longer carry the full source
-// prefix; those are left alone (strict prefix rule; a truncated bound
-// widens matching, it cannot exclude the file).
-func rewriteDataFileBoundsForField(df iceberg.DataFile, fieldID int, mapping PrefixMapping) (bool, error) {
+// rewriteFilePathBounds applies mapping to the lower_bounds / upper_bounds of
+// a position-delete entry's file-path columns (reservedFieldIDFilePath and
+// reservedFieldIDFile). Bounds of every other column are user data and must
+// never be rewritten (design rule D4).
+//
+// A bound that does not end up under the target prefix is removed. That is a
+// writer-truncated one, too short to hold the source prefix: left alone it still
+// sorts where the old bucket did, so a reader comparing it with a data file at
+// the target can decide the delete file does not apply, and the deleted rows
+// come back. Without the bound, readers open the file and look.
+func rewriteFilePathBounds(df iceberg.DataFile, mapping PrefixMapping) (bool, error) {
 	changed := false
 	for _, name := range []string{"LowerBounds", "UpperBounds"} {
 		field, err := dataFileField(df, name)
@@ -637,6 +645,7 @@ func rewriteDataFileBoundsForField(df iceberg.DataFile, fieldID int, mapping Pre
 			continue
 		}
 		slice := field.Elem()
+		kept := reflect.MakeSlice(slice.Type(), 0, slice.Len())
 		for i := 0; i < slice.Len(); i++ {
 			elem := slice.Index(i)
 			key := elem.FieldByName("Key")
@@ -645,15 +654,21 @@ func rewriteDataFileBoundsForField(df iceberg.DataFile, fieldID int, mapping Pre
 				key.Kind() != reflect.Int || val.Type() != reflect.TypeFor[[]byte]() {
 				return changed, fmt.Errorf("DataFile.%s element is not colMap[int, []byte] (iceberg-go API drift?)", name)
 			}
-			if int(key.Int()) != fieldID {
-				continue
+			if id := key.Int(); id == reservedFieldIDFilePath || id == reservedFieldIDFile {
+				old := string(val.Bytes())
+				next := mapping.Apply(old)
+				if !strings.HasPrefix(next, mapping.Target) {
+					changed = true
+					continue
+				}
+				if next != old {
+					val.SetBytes([]byte(next))
+					changed = true
+				}
 			}
-			old := string(val.Bytes())
-			if next := mapping.Apply(old); next != old {
-				val.SetBytes([]byte(next))
-				changed = true
-			}
+			kept = reflect.Append(kept, elem)
 		}
+		slice.Set(kept)
 	}
 	return changed, nil
 }
