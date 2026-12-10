@@ -261,7 +261,29 @@ func TestRealWriters_DuckDB(t *testing.T) {
 		t.Run("duckdb-"+d.Label(), func(t *testing.T) {
 			ns := "d" + strings.ReplaceAll(d.Label(), ".", "_")
 			want := duckDBShapes(t, d, s, ns)
+			// DuckDB 2.0 writes referenced_data_file on V2 delete entries.
+			withDeletes := []string{"deletes", "dml", "part_del"}
+			writesRefs := strings.HasPrefix(d.Label(), "2.")
+			refs := map[string]map[string]string{}
+			if writesRefs {
+				for _, table := range withDeletes {
+					if refs[table] = deleteReferences(ctx, t, s, ns, table); len(refs[table]) == 0 {
+						t.Fatalf("%s: the fixture has no referenced_data_file to carry over", table)
+					}
+				}
+			}
 			post := rebaseAndVerify(ctx, t, s, reader, py, ns, want)
+
+			for _, table := range withDeletes {
+				got := deleteReferences(ctx, t, s, ns, table)
+				if writesRefs && !maps.Equal(got, refs[table]) {
+					t.Errorf("%s: references changed:\n pre  %v\n post %v", table, refs[table], got)
+				}
+				// The writer reads its own deletes back, by reference where it has one.
+				if n := d.QueryInt64(t, s, fmt.Sprintf("SELECT count(*) FROM lk.%s.%s", ns, table)); n != want[table] {
+					t.Errorf("%s: duckdb %s reads %d rows after the rebase, want %d", table, d.Label(), n, want[table])
+				}
+			}
 
 			// The rows a DELETE removed must still be gone.
 			for _, table := range []string{"deletes", "dml", "part_del"} {
@@ -457,6 +479,41 @@ func currentManifests(ctx context.Context, t *testing.T, s *harness.Stack, store
 	}
 	t.Fatalf("%s.%s has no current snapshot", ns, table)
 	return nil
+}
+
+// deleteReferences maps each delete file in the current snapshot to its
+// referenced_data_file, for the entries that have one. Both are relative to the
+// table location, and a reference outside it fails the test.
+func deleteReferences(ctx context.Context, t *testing.T, s *harness.Stack, ns, table string) map[string]string {
+	t.Helper()
+	store := s.StorageClient()
+	location := strings.TrimSuffix(s.LoadCatalogTable(ctx, t, ns, table).Location, "/") + "/"
+	refs := map[string]string{}
+	for _, mf := range currentManifests(ctx, t, s, store, ns, table) {
+		if mf.ManifestContent() != iceberg.ManifestContentDeletes {
+			continue
+		}
+		raw, err := store.GetObject(ctx, mf.FilePath())
+		if err != nil {
+			t.Fatalf("get manifest: %v", err)
+		}
+		entries, err := iceberg.ReadManifest(mf, bytes.NewReader(raw), false)
+		if err != nil {
+			t.Fatalf("decode manifest %s: %v", mf.FilePath(), err)
+		}
+		for _, e := range entries {
+			ref := e.DataFile().ReferencedDataFile()
+			if ref == nil {
+				continue
+			}
+			rel, ok := strings.CutPrefix(*ref, location)
+			if !ok {
+				t.Errorf("%s: %s references %s, outside the table at %s", table, e.DataFile().FilePath(), *ref, location)
+			}
+			refs[strings.TrimPrefix(e.DataFile().FilePath(), location)] = rel
+		}
+	}
+	return refs
 }
 
 // TestRealWriters_V3RowLineage rebases a multi-snapshot V3 table and requires

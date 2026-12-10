@@ -122,7 +122,7 @@ func TestEngine_E2E_MinIO(t *testing.T) {
 		if err != nil {
 			t.Fatalf("get rewritten manifest: %v", err)
 		}
-		mfList := iceberg.NewManifestFile(2, newManifestURI, int64(len(newManifestRaw)), 0, seed.SnapshotID).Build()
+		mfList := iceberg.NewManifestBuilder(2, newManifestURI, int64(len(newManifestRaw)), 0, seed.SnapshotID).Build()
 		entries, err := iceberg.ReadManifest(mfList, bytes.NewReader(newManifestRaw), false)
 		if err != nil {
 			t.Fatalf("read rewritten manifest: %v", err)

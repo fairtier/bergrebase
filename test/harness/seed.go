@@ -97,8 +97,8 @@ func SeedV2Basic(ctx context.Context, t *testing.T, store *bergstorage.Client, b
 	}
 	df := dfb.Build()
 	entry := iceberg.NewManifestEntryBuilder(iceberg.EntryStatusADDED, &seed.SnapshotID, df).
-		SequenceNum(1).
-		FileSequenceNum(1).
+		DataSequenceNumber(1).
+		FileSequenceNumber(1).
 		Build()
 
 	manBuf := &bytes.Buffer{}
@@ -278,7 +278,7 @@ func SeedV2Wide(ctx context.Context, t *testing.T, store *bergstorage.Client, bu
 		sid := snapID
 		entries = append(entries,
 			iceberg.NewManifestEntryBuilder(iceberg.EntryStatusADDED, &sid, dfb.Build()).
-				SequenceNum(seqNum).FileSequenceNum(seqNum).Build(),
+				DataSequenceNumber(seqNum).FileSequenceNumber(seqNum).Build(),
 		)
 	}
 
@@ -432,7 +432,7 @@ func SeedV2WithPositionDeletes(ctx context.Context, t *testing.T, store *bergsto
 	}
 	sid1 := snap1ID
 	dataEntry := iceberg.NewManifestEntryBuilder(iceberg.EntryStatusADDED, &sid1, dataDFB.Build()).
-		SequenceNum(snap1Seq).FileSequenceNum(snap1Seq).Build()
+		DataSequenceNumber(snap1Seq).FileSequenceNumber(snap1Seq).Build()
 
 	manBuf := &bytes.Buffer{}
 	mfData, err := iceberg.WriteManifest(manURI, manBuf, 2, spec, schema, snap1ID, []iceberg.ManifestEntry{dataEntry})
@@ -453,7 +453,7 @@ func SeedV2WithPositionDeletes(ctx context.Context, t *testing.T, store *bergsto
 	delDFB = delDFB.ReferencedDataFile(dataURI)
 	sid2 := snap2ID
 	delEntry := iceberg.NewManifestEntryBuilder(iceberg.EntryStatusADDED, &sid2, delDFB.Build()).
-		SequenceNum(snap2Seq).FileSequenceNum(snap2Seq).Build()
+		DataSequenceNumber(snap2Seq).FileSequenceNumber(snap2Seq).Build()
 
 	delManBuf := &bytes.Buffer{}
 	mfDel, err := WriteDeleteManifest(delManURI, delManBuf, 2, spec, schema, snap2ID, snap2Seq, []iceberg.ManifestEntry{delEntry})
@@ -609,7 +609,7 @@ func SeedV2WithEqualityDeletes(ctx context.Context, t *testing.T, store *bergsto
 	}
 	sid1 := snap1ID
 	dataEntry := iceberg.NewManifestEntryBuilder(iceberg.EntryStatusADDED, &sid1, dataDFB.Build()).
-		SequenceNum(snap1Seq).FileSequenceNum(snap1Seq).Build()
+		DataSequenceNumber(snap1Seq).FileSequenceNumber(snap1Seq).Build()
 
 	manBuf := &bytes.Buffer{}
 	mfData, err := iceberg.WriteManifest(manURI, manBuf, 2, spec, schema, snap1ID, []iceberg.ManifestEntry{dataEntry})
@@ -630,7 +630,7 @@ func SeedV2WithEqualityDeletes(ctx context.Context, t *testing.T, store *bergsto
 	delDFB = delDFB.EqualityFieldIDs([]int{idFieldID})
 	sid2 := snap2ID
 	delEntry := iceberg.NewManifestEntryBuilder(iceberg.EntryStatusADDED, &sid2, delDFB.Build()).
-		SequenceNum(snap2Seq).FileSequenceNum(snap2Seq).Build()
+		DataSequenceNumber(snap2Seq).FileSequenceNumber(snap2Seq).Build()
 
 	delManBuf := &bytes.Buffer{}
 	mfDel, err := WriteDeleteManifest(delManURI, delManBuf, 2, spec, schema, snap2ID, snap2Seq, []iceberg.ManifestEntry{delEntry})

@@ -124,7 +124,7 @@ func TestMigrateOne_E2E_V2Wide(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read rewritten manifest: %v", err)
 	}
-	mfDesc := iceberg.NewManifestFile(2, wantManifestURI, int64(len(manifestRaw)), 0, seed.SnapshotID).Build()
+	mfDesc := iceberg.NewManifestBuilder(2, wantManifestURI, int64(len(manifestRaw)), 0, seed.SnapshotID).Build()
 	entries, err := iceberg.ReadManifest(mfDesc, bytes.NewReader(manifestRaw), false)
 	if err != nil {
 		t.Fatalf("decode rewritten manifest: %v", err)

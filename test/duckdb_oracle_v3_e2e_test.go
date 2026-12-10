@@ -68,7 +68,7 @@ func TestDuckDBOracle_V3_RowLineage(t *testing.T) {
 	dfb.FirstRowID(0)
 	sid := snapID
 	entry := iceberg.NewManifestEntryBuilder(iceberg.EntryStatusADDED, &sid, dfb.Build()).
-		SequenceNum(seqNum).FileSequenceNum(seqNum).Build()
+		DataSequenceNumber(seqNum).FileSequenceNumber(seqNum).Build()
 
 	manURI := srcURI("metadata/m1.avro")
 	manBuf := &bytes.Buffer{}

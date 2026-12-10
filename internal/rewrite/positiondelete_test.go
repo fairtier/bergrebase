@@ -75,7 +75,7 @@ func buildPosDeleteManifest(t *testing.T, manifestURI, deleteURI string, deleteS
 		Build()
 	snapshotID := int64(1)
 	entry := iceberg.NewManifestEntryBuilder(iceberg.EntryStatusADDED, &snapshotID, df).
-		SequenceNum(1).FileSequenceNum(1).Build()
+		DataSequenceNumber(1).FileSequenceNumber(1).Build()
 
 	buf := &bytes.Buffer{}
 	cnt := &countingWriter{w: buf}

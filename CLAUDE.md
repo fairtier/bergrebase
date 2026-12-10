@@ -96,11 +96,10 @@ changing rewrite logic.
 6. **Preserve everything that is not a path.** Entry status, snapshot IDs,
    sequence numbers and `first_row_id` must come out as they went in. A
    DELETED entry rewritten as ADDED resurrects its rows; a snapshot ID through
-   float64 changes. If something cannot be preserved, refuse. One explicit
-   exception: `referenced_data_file` on a V2 manifest is dropped, because
-   iceberg-go's v2 schema has no field 143. Refusing would block every V2 table
-   with it, DuckDB 2.0's included, and readers fall back to the delete file's
-   own `file_path` column.
+   float64 changes. If something cannot be preserved, refuse. When bumping
+   iceberg-go, diff its manifest schemas (`internal/avro_schemas.go`): a
+   path-bearing field it starts to write comes out with the source URI until the
+   rewriter handles it, as `referenced_data_file` on V2 would have in 0.8.0.
 7. **Catalog swap is the last step.** The engine returns the new
    metadata location; only then does `cmd/bergrb` call
    `SwapMetadataLocation`. The REST implementation prefers a single

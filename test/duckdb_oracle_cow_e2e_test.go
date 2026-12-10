@@ -70,7 +70,7 @@ func TestDuckDBOracle_CoW(t *testing.T) {
 	}
 	sid1 := snap1ID
 	addEntry := iceberg.NewManifestEntryBuilder(iceberg.EntryStatusADDED, &sid1, dfb1.Build()).
-		SequenceNum(snap1Seq).FileSequenceNum(snap1Seq).Build()
+		DataSequenceNumber(snap1Seq).FileSequenceNumber(snap1Seq).Build()
 
 	manURI1 := srcURI("metadata/m1.avro")
 	manBuf1 := &bytes.Buffer{}
@@ -110,7 +110,7 @@ func TestDuckDBOracle_CoW(t *testing.T) {
 	}
 	sid2 := snap2ID
 	add2Entry := iceberg.NewManifestEntryBuilder(iceberg.EntryStatusADDED, &sid2, dfb2.Build()).
-		SequenceNum(snap2Seq).FileSequenceNum(snap2Seq).Build()
+		DataSequenceNumber(snap2Seq).FileSequenceNumber(snap2Seq).Build()
 
 	manURI2 := srcURI("metadata/m2.avro")
 	manBuf2 := &bytes.Buffer{}

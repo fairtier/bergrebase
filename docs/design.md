@@ -49,16 +49,15 @@ Drawn from the Iceberg [table spec](https://iceberg.apache.org/spec/) and
 | Field                                                                                  | Path?                                                                                                                                                                                                                                                                        |
 |----------------------------------------------------------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `data_file.file_path` (id 100)                                                         | YES                                                                                                                                                                                                                                                                          |
-| `data_file.referenced_data_file` (id 143, V2+ for delete files, V3 mandatory for DVs; **dropped from V2 manifests on rewrite**, see below)  | YES                                                                                                                                                                                                                                                                          |
+| `data_file.referenced_data_file` (id 143, V2+ for delete files, V3 mandatory for DVs)  | YES                                                                                                                                                                                                                                                                          |
 | `data_file.lower_bounds` / `upper_bounds` (ids 125/128)                                | NO for data and equality-delete entries, even if a data column literally holds bucket strings — bounds describe data, not paths. **YES for position-delete entries, field id 2147483546 only**: those bounds hold absolute data-file URIs and engines match delete files by them |
 | `data_file.file_size_in_bytes` (id 104)                                                | NO for byte-copied files. **YES for position-delete entries**: the body re-encode can change the byte length, and readers open the file at the declared length. `split_offsets` / `column_sizes` describe the old layout and are cleared on those entries                        |
 | `data_file.content_offset`, `content_size_in_bytes` (V3 DV)                            | NO — offsets inside the Puffin, unaffected by metadata-only rewrites                                                                                                                                                                                                         |
 
-`referenced_data_file` is lost on V2 because iceberg-go's v2 manifest schema has
-no field 143, so `bergrb` reports it as dropped (a hit with an empty `New`). This
-is the one deliberate exception to preserving everything that is not a path.
-Refusing would block DuckDB 2.0's V2 tables, and the field is only a hint: readers
-fall back to the delete file's own `file_path` column.
+`referenced_data_file` must be rewritten, not only kept: a reader that matches
+delete files by it ignores a delete file whose reference names no data file in the
+table. Releases up to v1.2.1 dropped the field from V2 manifests instead, which is
+safe, because readers then fall back to the delete file's own `file_path` column.
 
 ### Position delete files (V2)
 
