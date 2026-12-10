@@ -451,9 +451,8 @@ func TestClient_SwapMetadataLocation_FallbackOnAlreadyExists(t *testing.T) {
 
 // TestClient_SwapMetadataLocation_FallbackOnBadRequest verifies that a
 // server rejecting the unknown `overwrite` query parameter with 400
-// still gets the drop+register fallback (for this swap only — a 400
-// can also be a genuinely malformed request, so the mode is not
-// cached).
+// still gets the drop+register fallback (for this swap only, so the mode
+// is not cached).
 func TestClient_SwapMetadataLocation_FallbackOnBadRequest(t *testing.T) {
 	f := newFakeServer(t)
 	f.registerHandler = func(w http.ResponseWriter, r *http.Request) {
@@ -481,6 +480,36 @@ func TestClient_SwapMetadataLocation_FallbackOnBadRequest(t *testing.T) {
 	}
 	if got := c.swapMode.Load(); got != swapModeUnknown {
 		t.Errorf("swapMode should stay unknown after a 400 probe, got %d", got)
+	}
+}
+
+// TestClient_SwapMetadataLocation_BadLocationNeverDrops: a 400 about the new
+// location is not a server without overwrite support. Falling back would drop
+// the table, and a catalog already switched to the new bucket refuses the old
+// location too, so the rollback could not put it back.
+func TestClient_SwapMetadataLocation_BadLocationNeverDrops(t *testing.T) {
+	for name, message := range map[string]string{
+		"unreadable": `IO error at s3://new/v2.metadata.json: Unknown S3 error during head operation: NotFound`,
+		"outside":    `Provided location s3://new/v2.metadata.json is not a valid sublocation of the storage profile s3://old`,
+		"names only": `Table overwrite_log: cannot read s3://new/overwrite/v2.metadata.json`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFakeServer(t)
+			f.registerHandler = func(w http.ResponseWriter, _ *http.Request) {
+				http.Error(w, message, http.StatusBadRequest)
+			}
+			c := New(Config{URI: f.srv.URL, Token: "t"})
+			id := catalog.Identifier{Namespace: []string{"db"}, Name: "overwrite_log"}
+			err := c.SwapMetadataLocation(context.Background(), id, "s3://old/v1.metadata.json", "s3://new/overwrite/v2.metadata.json")
+			if err == nil || !strings.Contains(err.Error(), "atomic register") {
+				t.Errorf("want the register error, got %v", err)
+			}
+			for _, call := range f.calls {
+				if call.Method == http.MethodDelete {
+					t.Errorf("dropped the table over a bad location: %+v", call)
+				}
+			}
+		})
 	}
 }
 

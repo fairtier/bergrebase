@@ -129,7 +129,8 @@ TARGET_AWS_ACCESS_KEY_ID, TARGET_AWS_SECRET_ACCESS_KEY
 
 For full operational recipes — same-catalog bucket move, catalog swap
 with data in place (where you don't need `bergrebase`), catalog swap
-with bucket move, and disaster-recovery clone — see
+with bucket move, disaster-recovery clone, and a move to another storage
+provider — see
 [`docs/migration-recipes.md`](./docs/migration-recipes.md).
 
 ## How it works

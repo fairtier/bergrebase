@@ -136,7 +136,8 @@ package doc-comments, not just the code:
   (register-with-overwrite with a non-atomic drop+register fallback).
 - `README.md` — public-facing usage, coverage matrix, and the
   algorithm overview.
-- `docs/migration-recipes.md` — user-facing runbooks for the four
+- `docs/migration-recipes.md` — user-facing runbooks for the five
   migration scenarios (same-catalog bucket move, catalog swap with
-  data in place, catalog swap + bucket move, DR/staging clone).
+  data in place, catalog swap + bucket move, DR/staging clone, new
+  storage provider).
 - `k8s/README.md` — running `bergrb` as a `batch/v1` Job.

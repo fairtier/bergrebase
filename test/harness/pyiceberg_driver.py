@@ -10,9 +10,11 @@ import json
 import sys
 
 import pyarrow as pa
+import pyarrow.parquet as pq
 from pyiceberg.catalog import load_catalog
 from pyiceberg.expressions import AlwaysTrue, And, GreaterThanOrEqual, LessThan
 from pyiceberg.io.pyarrow import PyArrowFileIO
+from pyiceberg.manifest import DataFileContent
 from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.transforms import BucketTransform, DayTransform, IdentityTransform
@@ -64,9 +66,10 @@ class Driver:
                 "warehouse": req["warehouse"],
             },
         )
-        # The catalog hands out its in-network S3 endpoint, which only resolves
+        # With vended set, tables keep the endpoint and temporary credentials the
+        # catalog hands out. Otherwise the catalog's S3 endpoint only resolves
         # inside the Docker network, so every table gets this FileIO instead.
-        self.io = PyArrowFileIO(
+        self.io = None if req["vended"] else PyArrowFileIO(
             {
                 "s3.endpoint": s3["endpoint"],
                 "s3.access-key-id": s3["access_key"],
@@ -76,16 +79,21 @@ class Driver:
             }
         )
 
-    def table(self, name):
-        t = self.catalog.load_table((self.ns, name))
-        t.io = self.io
+    def table(self, name, ns=None):
+        return self.opened(self.catalog.load_table((ns or self.ns, name)))
+
+    def tables(self, req):
+        """The request's [namespace, name] pairs, opened."""
+        return (self.table(name, ns) for ns, name in req["tables"])
+
+    def opened(self, t):
+        if self.io is not None:
+            t.io = self.io
         return t
 
     def create(self, name, spec=None):
         kwargs = {"partition_spec": spec} if spec else {}
-        t = self.catalog.create_table((self.ns, name), schema=SCHEMA, **kwargs)
-        t.io = self.io
-        return t
+        return self.opened(self.catalog.create_table((self.ns, name), schema=SCHEMA, **kwargs))
 
     def write_shapes(self, _req):
         self.catalog.create_namespace_if_not_exists(self.ns)
@@ -135,7 +143,7 @@ class Driver:
         self.catalog.create_namespace_if_not_exists(self.ns)
         by_g = PartitionSpec(PartitionField(2, 1000, IdentityTransform(), "g"))
         t = self.catalog.create_table((self.ns, req["table"]), schema=SCHEMA, partition_spec=by_g, properties={"format-version": "1"})
-        t.io = self.io
+        self.opened(t)
         t.append(rows(1, 101))
         t.append(rows(101, 201))
         t.delete(LessThan("id", 20))
@@ -145,6 +153,59 @@ class Driver:
         t.append(rows(201, 301))
         t.delete(LessThan("id", 150))
         return {}
+
+    def respec(self, req):
+        """A table partitioned by g, then by day, with files and deletes under both specs."""
+        self.catalog.create_namespace_if_not_exists(self.ns)
+        t = self.create(req["table"], PartitionSpec(PartitionField(2, 1000, IdentityTransform(), "g")))
+        t.append(rows(1, 101))
+        with t.update_spec() as spec:
+            spec.remove_field("g")
+            spec.add_field("ts", DayTransform(), "ts_day")
+        t.append(rows(101, 201))
+        t.delete(And(GreaterThanOrEqual("id", 90), LessThan("id", 111)))
+        return {}
+
+    def append(self, req):
+        for t in self.tables(req):
+            t.append(rows(req["lo"], req["hi"]))
+        return {}
+
+    def create_and_append(self, req):
+        self.catalog.create_namespace_if_not_exists(self.ns)
+        self.create(req["table"]).append(rows(1, 11))
+        return {}
+
+    def late_append(self, req):
+        """Open the table, say so, wait for a line on stdin, then append."""
+        t = self.table(req["table"])
+        print("opened", flush=True)
+        sys.stdin.readline()
+        t.append(rows(req["lo"], req["hi"]))
+        return {}
+
+    def uris(self, req):
+        return [self.table_uris(t) for t in self.tables(req)]
+
+    def table_uris(self, t):
+        """Every storage URI reachable from the table's metadata: all snapshots,
+        DELETED entries and position-delete rows included."""
+        meta = t.metadata
+        found = {t.metadata_location, meta.location, *t.properties.values()}
+        found |= {e.metadata_file for e in meta.metadata_log}
+        found |= {s.statistics_path for s in meta.statistics}
+        found |= {s.statistics_path for s in meta.partition_statistics}
+        for snap in meta.snapshots:
+            found.add(snap.manifest_list)
+            for manifest in snap.manifests(t.io):
+                found.add(manifest.manifest_path)
+                for entry in manifest.fetch_manifest_entry(t.io, discard_deleted=False):
+                    f = entry.data_file
+                    found.add(f.file_path)
+                    if f.content == DataFileContent.POSITION_DELETES:
+                        with t.io.new_input(f.file_path).open() as body:
+                            found |= set(pq.read_table(body)["file_path"].to_pylist())
+        return sorted(u for u in found if u.startswith("s3://"))
 
     def append_batches(self, req):
         self.catalog.create_namespace_if_not_exists(self.ns)
@@ -165,7 +226,9 @@ class Driver:
         return {}
 
     def read(self, req):
-        t = self.table(req["table"])
+        return [self.read_table(t) for t in self.tables(req)]
+
+    def read_table(self, t):
         data = t.scan().to_arrow()
         lines = sorted(json.dumps(r, default=str, sort_keys=True) for r in data.to_pylist())
         return {
@@ -176,7 +239,7 @@ class Driver:
 
 
 def main():
-    req = json.load(sys.stdin)
+    req = json.loads(sys.stdin.readline())
     json.dump(getattr(Driver(req), req["op"])(req), sys.stdout)
 
 

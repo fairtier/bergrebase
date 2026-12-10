@@ -20,6 +20,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/smithy-go"
+	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/modules/minio"
 
 	bergstorage "github.com/fairtier/bergrebase/internal/storage"
@@ -47,6 +48,13 @@ import (
 // unmaintained.
 const defaultMinioImage = "docker.io/pgsty/silo:RELEASE.2026-09-03T13-18-01Z"
 
+func minioImage() string {
+	if img := os.Getenv("BERGREBASE_TEST_MINIO_IMAGE"); img != "" {
+		return img
+	}
+	return defaultMinioImage
+}
+
 // MinIO holds a running MinIO testcontainer plus the connection details
 // the e2e tests need.
 type MinIO struct {
@@ -55,6 +63,8 @@ type MinIO struct {
 	SecretKey    string
 	SourceBucket string // s3://<SourceBucket>/...
 	TargetBucket string // s3://<TargetBucket>/...
+
+	container testcontainers.Container // set by StartProviders
 }
 
 // StartMinIO launches a single MinIO container with two empty buckets
@@ -64,11 +74,7 @@ type MinIO struct {
 func StartMinIO(ctx context.Context, t *testing.T) *MinIO {
 	t.Helper()
 
-	img := os.Getenv("BERGREBASE_TEST_MINIO_IMAGE")
-	if img == "" {
-		img = defaultMinioImage
-	}
-	c, err := minio.Run(ctx, img)
+	c, err := minio.Run(ctx, minioImage())
 	if err != nil {
 		if isDockerUnavailable(err) {
 			SkipOrFail(t, "docker unavailable, skipping testcontainers test: %v", err)

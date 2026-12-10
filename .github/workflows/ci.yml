@@ -89,7 +89,7 @@ jobs:
           oracles=$(jq -r 'select(.Action == "pass" and (.Test // "" | test("^TestDuckDBOracle_[^/]*$"))) | .Test' "$events" | wc -l)
           writers=$(jq -r 'select(.Action == "pass" and (.Test // "" | test("^TestRealWriters_[^/]*$"))) | .Test' "$events" | wc -l)
           echo "passed: $oracles DuckDB oracle tests, $writers real-writer tests"
-          if (( oracles < 8 || writers < 9 )); then
-            echo "::error::expected at least 8 oracle and 9 real-writer tests to pass"
+          if (( oracles < 8 || writers < 14 )); then
+            echo "::error::expected at least 8 oracle and 14 real-writer tests to pass"
             exit 1
           fi

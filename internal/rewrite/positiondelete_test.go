@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"maps"
 	"strings"
 	"testing"
 
@@ -233,5 +234,49 @@ func TestWalkPositionDeleteFile_ForeignPrefixFailsDryRun(t *testing.T) {
 	}
 	if len(store.puts) != 0 {
 		t.Errorf("dry-run walk must not write, got PUTs: %v", putKeys(store))
+	}
+}
+
+// Bounds of a position delete's file-path columns must not keep the old bucket,
+// whichever reserved id the writer used, and a truncated one must go: it sorts
+// by the old bucket's name and excludes the moved data files.
+func TestRewriteFilePathBounds(t *testing.T) {
+	mapping := PrefixMapping{Source: "s3://old/", Target: "s3://brand-new/"}
+	const oldURI, newURI = "s3://old/t/data/f1.parquet", "s3://brand-new/t/data/f1.parquet"
+	in := map[int][]byte{
+		1:                       []byte(oldURI),
+		2:                       []byte("s3://ol"),
+		reservedFieldIDFilePath: []byte(oldURI),
+		reservedFieldIDFile:     []byte(oldURI),
+	}
+	for name, tc := range map[string]struct {
+		pathBound string
+		want      map[int]string
+	}{
+		"full":      {oldURI, map[int]string{1: oldURI, 2: "s3://ol", reservedFieldIDFilePath: newURI, reservedFieldIDFile: newURI}},
+		"rewritten": {newURI, map[int]string{1: oldURI, 2: "s3://ol", reservedFieldIDFilePath: newURI, reservedFieldIDFile: newURI}},
+		"truncated": {"s3://ol", map[int]string{1: oldURI, 2: "s3://ol", reservedFieldIDFile: newURI}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			in[reservedFieldIDFilePath] = []byte(tc.pathBound)
+			dfb, err := iceberg.NewDataFileBuilder(*iceberg.UnpartitionedSpec, iceberg.EntryContentPosDeletes, "s3://old/t/data/d1.parquet",
+				iceberg.ParquetFile, map[int]any{}, nil, nil, 2, 10)
+			if err != nil {
+				t.Fatal(err)
+			}
+			df := dfb.LowerBoundValues(in).UpperBoundValues(in).Build()
+			if _, err := rewriteFilePathBounds(df, mapping); err != nil {
+				t.Fatal(err)
+			}
+			for side, bounds := range map[string]map[int][]byte{"lower": df.LowerBoundValues(), "upper": df.UpperBoundValues()} {
+				got := map[int]string{}
+				for id, v := range bounds {
+					got[id] = string(v)
+				}
+				if !maps.Equal(got, tc.want) {
+					t.Errorf("%s bounds:\n got  %v\n want %v", side, got, tc.want)
+				}
+			}
+		})
 	}
 }

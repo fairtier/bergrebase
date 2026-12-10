@@ -50,7 +50,7 @@ Drawn from the Iceberg [table spec](https://iceberg.apache.org/spec/) and
 |----------------------------------------------------------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `data_file.file_path` (id 100)                                                         | YES                                                                                                                                                                                                                                                                          |
 | `data_file.referenced_data_file` (id 143, V2+ for delete files, V3 mandatory for DVs)  | YES                                                                                                                                                                                                                                                                          |
-| `data_file.lower_bounds` / `upper_bounds` (ids 125/128)                                | NO for data and equality-delete entries, even if a data column literally holds bucket strings — bounds describe data, not paths. **YES for position-delete entries, field id 2147483546 only**: those bounds hold absolute data-file URIs and engines match delete files by them |
+| `data_file.lower_bounds` / `upper_bounds` (ids 125/128)                                | NO for data and equality-delete entries, even if a data column literally holds bucket strings — bounds describe data, not paths. **YES for position-delete entries, field ids 2147483546 (`file_path`) and 2147483646 (`_file`, where DuckDB up to 1.5.6 puts the same bounds)**: they hold absolute data-file URIs and engines match delete files by them. A bound that is not under the target prefix afterwards (truncated by its writer) is removed: kept, it would exclude the moved data files |
 | `data_file.file_size_in_bytes` (id 104)                                                | NO for byte-copied files. **YES for position-delete entries**: the body re-encode can change the byte length, and readers open the file at the declared length. `split_offsets` / `column_sizes` describe the old layout and are cleared on those entries                        |
 | `data_file.content_offset`, `content_size_in_bytes` (V3 DV)                            | NO — offsets inside the Puffin, unaffected by metadata-only rewrites                                                                                                                                                                                                         |
 
@@ -128,9 +128,13 @@ The Iceberg REST OpenAPI doesn't encode query-string capabilities in
 auto-detects on the first swap: try `register?overwrite=true`; on 2xx
 cache `swapMode=atomic`; on 409 / `AlreadyExistsException` cache
 `swapMode=drop+register` (a server that ignores the query parameter
-treats the call as a duplicate registration); on any other error
-propagate without poisoning the cache (transient errors retry detection
-on the next swap). The pre-swap `LoadTable` drift check runs before
+treats the call as a duplicate registration); on a 400 that names
+`overwrite` fall back for that swap only; on any other error, including any
+other 400, propagate with the catalog untouched and without poisoning the
+cache (transient errors retry detection on the next swap). A 400 about the
+new location must never reach the fallback: when the catalog already stands
+on the new bucket it refuses the old location as well, so the drop could not
+be rolled back. The pre-swap `LoadTable` drift check runs before
 either path.
 
 Tested behaviour: Lakekeeper v0.12.4 takes the single-call path
