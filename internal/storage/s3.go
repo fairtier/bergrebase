@@ -178,6 +178,55 @@ func (c *Client) HeadObject(ctx context.Context, uri string) (int64, error) {
 	return *out.ContentLength, nil
 }
 
+// ListObjects returns the URI of every object whose key starts with the key
+// part of prefix, reading every page. It is used for bergrb's own records,
+// not for table data.
+func (c *Client) ListObjects(ctx context.Context, prefix string) ([]string, error) {
+	bucket, keyPrefix, err := ParseS3URI(prefix)
+	if err != nil {
+		return nil, err
+	}
+	cli, err := c.client(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var uris []string
+	pages := s3.NewListObjectsV2Paginator(cli, &s3.ListObjectsV2Input{
+		Bucket: aws.String(bucket),
+		Prefix: aws.String(keyPrefix),
+	})
+	for pages.HasMorePages() {
+		page, err := pages.NextPage(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("storage: list %s: %w", prefix, err)
+		}
+		for _, obj := range page.Contents {
+			uris = append(uris, "s3://"+bucket+"/"+aws.ToString(obj.Key))
+		}
+	}
+	return uris, nil
+}
+
+// DeleteObject removes the object at uri. Deleting a missing object is not
+// an error.
+func (c *Client) DeleteObject(ctx context.Context, uri string) error {
+	bucket, key, err := ParseS3URI(uri)
+	if err != nil {
+		return err
+	}
+	cli, err := c.client(ctx)
+	if err != nil {
+		return err
+	}
+	if _, err := cli.DeleteObject(ctx, &s3.DeleteObjectInput{
+		Bucket: aws.String(bucket),
+		Key:    aws.String(key),
+	}); err != nil {
+		return fmt.Errorf("storage: delete %s: %w", uri, err)
+	}
+	return nil
+}
+
 // ParseS3URI splits an "s3://bucket/key" URI into its bucket and key
 // components. The key may contain forward slashes; an empty key is an
 // error since every Iceberg path is an object, not a bucket root.

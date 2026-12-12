@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -826,4 +827,173 @@ func sliceEq(a, b []string) bool {
 		}
 	}
 	return true
+}
+
+// TestClient_SwapMetadataLocation_BareConflictNotCached: a 409 that does not
+// name AlreadyExistsException falls back for the swap at hand but does not
+// commit the rest of the run to drop+register.
+func TestClient_SwapMetadataLocation_BareConflictNotCached(t *testing.T) {
+	f := newFakeServer(t)
+	f.registerHandler = func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("overwrite") == "true" {
+			http.Error(w, `{"error":{"message":"conflict","code":409}}`, http.StatusConflict)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}
+	c := New(Config{URI: f.srv.URL, Token: "t"})
+	id := catalog.Identifier{Namespace: []string{"db"}, Name: "orders"}
+	if err := c.SwapMetadataLocation(context.Background(), id, "s3://old/v1.metadata.json", "s3://new/v2.metadata.json"); err != nil {
+		t.Fatalf("Swap: %v", err)
+	}
+	want := []string{
+		"GET /v1/config",
+		"GET /v1/ws-001/namespaces/db/tables/orders",
+		"POST /v1/ws-001/namespaces/db/register",        // probe → bare 409
+		"DELETE /v1/ws-001/namespaces/db/tables/orders", // drop
+		"POST /v1/ws-001/namespaces/db/register",        // fallback register
+	}
+	if got := formatCalls(f.calls); !sliceEq(got, want) {
+		t.Errorf("call sequence:\n got=%v\nwant=%v", got, want)
+	}
+	if got := c.swapMode.Load(); got != swapModeUnknown {
+		t.Errorf("swapMode should stay unknown after a bare 409, got %d", got)
+	}
+}
+
+func TestIsAlreadyExists(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		body   string
+		want   bool
+	}{
+		{http.StatusConflict, `{"error":{"type":"AlreadyExistsException","code":409}}`, true},
+		{http.StatusBadRequest, `AlreadyExistsException: table exists`, true},
+		{http.StatusConflict, `{"error":{"type":"CommitFailedException","code":409}}`, false},
+		{http.StatusConflict, ``, false},
+		{http.StatusInternalServerError, `AlreadyExistsException`, false},
+	} {
+		err := &httpError{Status: tc.status, Body: tc.body}
+		if got := isAlreadyExists(err); got != tc.want {
+			t.Errorf("isAlreadyExists(%d %q) = %v, want %v", tc.status, tc.body, got, tc.want)
+		}
+	}
+}
+
+// TestRejectsOverwrite_IgnoresQuotedNames: a 400 that says "overwrite" only
+// because a quoted name contains it is about the location, not the parameter.
+func TestRejectsOverwrite_IgnoresQuotedNames(t *testing.T) {
+	id := catalog.Identifier{Namespace: []string{"overwrite_ns", "raw"}, Name: "orders"}
+	const loc = "s3://overwrite-bucket/wh/overwrite_ns/raw/orders/metadata/v2.metadata.json"
+	for name, tc := range map[string]struct {
+		body string
+		want bool
+	}{
+		"namespace":         {`Namespace overwrite_ns.raw: cannot read the location`, false},
+		"namespace element": {`no access to overwrite_ns`, false},
+		"target prefix":     {`Location s3://overwrite-bucket/wh/ is outside the allowed locations`, false},
+		"prefix no slash":   {`Location s3://overwrite-bucket/wh is outside the allowed locations`, false},
+		"bucket":            {`bucket overwrite-bucket is not allowed`, false},
+		"table location":    {`cannot read s3://overwrite-bucket/wh/overwrite_ns/raw/orders`, false},
+		"the parameter":     {`unknown query parameter: overwrite (namespace overwrite_ns)`, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := &httpError{Status: http.StatusBadRequest, Body: tc.body}
+			if got := rejectsOverwrite(err, id, loc); got != tc.want {
+				t.Errorf("rejectsOverwrite(%q) = %v, want %v", tc.body, got, tc.want)
+			}
+		})
+	}
+}
+
+// fakeJournal records the order of journal calls into the same call log as
+// the server, so a test can see the record precede the drop.
+type fakeJournal struct {
+	f          *fakeServer
+	failRecord bool
+	open       map[string]bool
+}
+
+func (j *fakeJournal) Dropping(_ context.Context, id catalog.Identifier, _, _ string) error {
+	j.f.calls = append(j.f.calls, recordedCall{Method: "JOURNAL", Path: "dropping " + id.Name})
+	if j.failRecord {
+		return errors.New("bucket unreachable")
+	}
+	j.open[id.Name] = true
+	return nil
+}
+
+func (j *fakeJournal) Registered(_ context.Context, id catalog.Identifier) error {
+	j.f.calls = append(j.f.calls, recordedCall{Method: "JOURNAL", Path: "registered " + id.Name})
+	delete(j.open, id.Name)
+	return nil
+}
+
+// TestClient_DropRegister_Journal: the record is written before the drop and
+// cleared once the table is registered again, at either location. When the
+// register and the rollback both fail it stays, because the table is gone.
+func TestClient_DropRegister_Journal(t *testing.T) {
+	id := catalog.Identifier{Namespace: []string{"db"}, Name: "orders"}
+	for name, tc := range map[string]struct {
+		failNew, failOld bool
+		wantOpen         bool
+		wantErr          string
+	}{
+		"register works":     {},
+		"rolled back":        {failNew: true, wantErr: "rolled back"},
+		"rollback fails too": {failNew: true, failOld: true, wantOpen: true, wantErr: "NOT in the catalog"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFakeServer(t)
+			f.disableAtomic = true
+			j := &fakeJournal{f: f, open: map[string]bool{}}
+			f.registerHandler = func(w http.ResponseWriter, r *http.Request) {
+				body, _ := io.ReadAll(r.Body)
+				switch {
+				case r.URL.Query().Get("overwrite") == "true":
+					http.Error(w, `{"error":{"type":"AlreadyExistsException","code":409}}`, http.StatusConflict)
+				case tc.failNew && strings.Contains(string(body), "s3://new/"),
+					tc.failOld && strings.Contains(string(body), "s3://old/"):
+					http.Error(w, "unavailable", http.StatusServiceUnavailable)
+				default:
+					w.WriteHeader(http.StatusOK)
+				}
+			}
+			c := New(Config{URI: f.srv.URL, Token: "t", Journal: j})
+			err := c.SwapMetadataLocation(context.Background(), id, "s3://old/v1.metadata.json", "s3://new/v2.metadata.json")
+			if tc.wantErr == "" && err != nil {
+				t.Fatalf("Swap: %v", err)
+			}
+			if tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
+				t.Fatalf("Swap error = %v, want %q", err, tc.wantErr)
+			}
+			calls := formatCalls(f.calls)
+			dropping, drop := slices.Index(calls, "JOURNAL dropping orders"), slices.Index(calls, "DELETE /v1/ws-001/namespaces/db/tables/orders")
+			if dropping < 0 || drop < 0 || dropping > drop {
+				t.Errorf("the record must precede the drop: %v", calls)
+			}
+			if j.open["orders"] != tc.wantOpen {
+				t.Errorf("record open = %v, want %v; calls %v", j.open["orders"], tc.wantOpen, calls)
+			}
+		})
+	}
+}
+
+// TestClient_DropRegister_NoRecordNoDrop: a table whose record cannot be
+// written is not dropped.
+func TestClient_DropRegister_NoRecordNoDrop(t *testing.T) {
+	f := newFakeServer(t)
+	f.disableAtomic = true
+	j := &fakeJournal{f: f, open: map[string]bool{}, failRecord: true}
+	c := New(Config{URI: f.srv.URL, Token: "t", Journal: j})
+	id := catalog.Identifier{Namespace: []string{"db"}, Name: "orders"}
+	err := c.SwapMetadataLocation(context.Background(), id, "s3://old/v1.metadata.json", "s3://new/v2.metadata.json")
+	if err == nil || !strings.Contains(err.Error(), "not dropped") {
+		t.Fatalf("want a not-dropped error, got %v", err)
+	}
+	for _, call := range f.calls {
+		if call.Method == http.MethodDelete {
+			t.Errorf("dropped a table without a record: %+v", call)
+		}
+	}
 }

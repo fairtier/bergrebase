@@ -62,7 +62,9 @@ The REST client first tries a single-call `register` with `overwrite`
 catalogs that honour it; Lakekeeper v0.12.4 does. Otherwise it falls back to
 `DropTable(purge=false)` + `RegisterTable`, which is **not atomic**: for one
 round-trip the table is unregistered, and a process death in between leaves it
-so. Polaris 1.4.0 takes this fallback. `bergrb` logs a warning when it does.
+so. Polaris 1.4.0 takes this fallback. `bergrb` logs a warning when it does,
+and records the table before dropping it so a later run can find it (see
+[Known limits](#known-limits)).
 
 ### Writers
 
@@ -106,7 +108,7 @@ Other flags worth knowing: `--table` (single-table instead of
 namespace in the warehouse — mutually exclusive with `--namespace`,
 `--table`, and `--all-tables`), `--keep-going` (continue past per-table
 failures rather than aborting the run), `--current-snapshot-only` (skip
-historical snapshots — faster, but breaks time travel), `--no-validate`
+historical snapshots — faster, but breaks time travel; see below), `--no-validate`
 (skip the post-migration check), `--source-path-style` /
 `--target-path-style` (for MinIO and other servers that need path-style
 addressing), `--max-object-size` (raise the per-object read cap —
@@ -119,6 +121,15 @@ other — a slash-less prefix would also match sibling paths
 (`s3://b/warehouse` matches `s3://b/warehouse2/…`), and a nested pair
 breaks idempotent re-runs.
 
+`--current-snapshot-only` rewrites only the current snapshot's manifest list and
+manifests. The other snapshots stay in `metadata.json`, their manifest-list URIs
+rewritten to the target, but the copies of those files in the target bucket
+still name the source. A branch or tag that points at an older snapshot
+therefore still reads from the old bucket, and so does anything that opens an
+old `metadata.json` from `metadata-log` (`bergrb` never rewrites those files,
+with or without the flag). Once the old bucket is gone those reads fail.
+Leave the flag off if a branch or tag points at an older snapshot.
+
 Credentials for object storage are read from environment variables, with
 `SOURCE_*` and `TARGET_*` prefixes:
 
@@ -126,6 +137,10 @@ Credentials for object storage are read from environment variables, with
 SOURCE_AWS_ACCESS_KEY_ID, SOURCE_AWS_SECRET_ACCESS_KEY
 TARGET_AWS_ACCESS_KEY_ID, TARGET_AWS_SECRET_ACCESS_KEY
 ```
+
+The target credentials need to read, write, list and delete: `bergrb` keeps a
+record of each table it drops under `<target-prefix>_bergrb/dropped-tables/`
+(see [Known limits](#known-limits)), and every run lists that place first.
 
 For full operational recipes — same-catalog bucket move, catalog swap
 with data in place (where you don't need `bergrebase`), catalog swap
@@ -167,12 +182,14 @@ that *isn't* a path.
    keys.
 6. **Every file is written at the same key it had in the source bucket**
    (just under the new prefix). Re-running the same command is a no-op for
-   files already present, which means partial runs and SIGKILLs resume
-   cleanly.
+   files already present, which means partial runs and SIGKILLs before the
+   catalog swap resume cleanly.
 7. **Catalog swap.** Prefer a single `register` with `overwrite` (atomic
    where the catalog honours it); otherwise `DropTable(purge=false)` +
-   `RegisterTable`, which is not atomic. On register failure, roll the
-   catalog pointer back to the old metadata location so reads keep working.
+   `RegisterTable`, which is not atomic. Before the drop, record the table
+   and its old metadata location on stdout and in the target bucket. On
+   register failure, roll the catalog pointer back to the old metadata
+   location so reads keep working.
 8. **Validate.** `LoadTable` post-swap, confirm the snapshot ID matches,
    `HEAD` every live data and delete file of the current snapshot on the
    target and compare its size with the manifest, read every live
@@ -272,10 +289,18 @@ caller's responsibility — bergrebase doesn't take catalog locks.
 - Register-with-overwrite auto-detection is heuristic (capability
   advertisement varies across servers and versions).
 - On the drop+register fallback (Polaris 1.4.0, and any catalog that does
-  not honour `overwrite`) the swap is not atomic. A SIGKILL between
-  `DropTable` and `RegisterTable` leaves the catalog with no entry for the
-  table. The data files and rewritten `metadata.json` survive intact in the
-  target bucket; manual re-registration is required. The single-call path is
+  not honour `overwrite`) the swap is not atomic. A SIGKILL or OOM between
+  `DropTable` and `RegisterTable`, or a register and rollback that both fail
+  (a catalog restarting, allowed locations already narrowed), leaves the
+  catalog with no entry for the table, and the table is in no listing. The
+  data files and both `metadata.json` files survive; the table has to be
+  registered again by hand. "Run it again" is not the recovery: **read the
+  failure first.** To make that hard to miss, `bergrb` prints the table and
+  both metadata locations to stdout before each drop and writes them to
+  `<target-prefix>_bergrb/dropped-tables/`. Every run checks those records
+  first and, while a recorded table does not load, exits non-zero without
+  doing anything else and prints how to register it again. The shipped
+  Kubernetes Jobs do not retry (`backoffLimit: 0`). The single-call path is
   unaffected.
 
 ## Building

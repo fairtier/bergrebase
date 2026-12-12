@@ -126,10 +126,12 @@ When the catalog doesn't honour that, fall back to two-step, which is
 The Iceberg REST OpenAPI doesn't encode query-string capabilities in
 `/v1/config`'s `endpoints` list, so the rest client (`internal/catalog/rest`)
 auto-detects on the first swap: try `register?overwrite=true`; on 2xx
-cache `swapMode=atomic`; on 409 / `AlreadyExistsException` cache
-`swapMode=drop+register` (a server that ignores the query parameter
-treats the call as a duplicate registration); on a 400 that names
-`overwrite` fall back for that swap only; on any other error, including any
+cache `swapMode=atomic`; on a 4xx whose body names `AlreadyExistsException`
+cache `swapMode=drop+register` (a server that ignores the query parameter
+treats the call as a duplicate registration); on a 409 that does not say
+`AlreadyExistsException`, or a 400 that names `overwrite` once the table's
+name, namespace and the new location with its parents (the target prefix
+among them) are taken out of the message, fall back for that swap only; on any other error, including any
 other 400, propagate with the catalog untouched and without poisoning the
 cache (transient errors retry detection on the next swap). A 400 about the
 new location must never reach the fallback: when the catalog already stands
@@ -152,11 +154,28 @@ atomic path eliminates that window entirely.
 table. The data files are intact (`purgeRequested=false`) and the new
 metadata.json is intact in object storage, but the catalog entry must
 be re-registered manually — `bergrb` cannot resume because it no
-longer has a `LoadTable` source of truth to compare against. The
-atomic register-with-overwrite path **does not** have this window.
-Operators on stacks that exercise the fallback (Polaris 1.4.0) should
-be aware that resume after process death may need manual intervention;
-prefer catalogs that support `register?overwrite=true`.
+longer has a `LoadTable` source of truth to compare against. A register
+and a rollback that both fail (two 5xx while the catalog restarts, or
+Polaris allowed-locations already trimmed to the new bucket) end the same
+way. The atomic register-with-overwrite path **does not** have this
+window; prefer catalogs that support `register?overwrite=true`.
+
+The table is then in no listing, so a rerun's selection and its final
+check cannot see it, and used to exit 0. Before each drop `bergrb`
+therefore prints the table and both metadata locations to stdout and
+writes them to `<target-prefix>_bergrb/dropped-tables/` (one object per
+table). It deletes the record once the table is registered again, at
+either location. Every run, dry runs included, reads the records first:
+a recorded table that loads is accounted for and its record is removed;
+one that does not makes the run exit non-zero before it does anything
+else, with the `register` call to put it back on stdout. The same check
+runs again after the last table. A record that cannot be written means
+no drop. The record lives in the target bucket because nothing else is
+both writable by every run and outlives the pod: the Kubernetes Jobs
+start a fresh pod per attempt, and a catalog-side marker would need
+namespace-property grants the swap does not otherwise need. The Jobs do
+not retry on their own (`backoffLimit: 0`): a failure on this path has to
+be read before anything runs again.
 
 ### D3. Process bottom-up
 
@@ -279,10 +298,13 @@ or a one-off shell session.
 
 ## Edge cases & gotchas
 
-1. **Multiple snapshots / time travel**. Default: rewrite all snapshots in
-   `metadata.json` and the last K entries of `metadata-log[]` (K =
-   `write.metadata.previous-versions-max`, default 100). Flag
-   `--current-snapshot-only` opts into "lose time travel" for speed.
+1. **Multiple snapshots / time travel**. Default: rewrite every snapshot's
+   manifest list and manifests. The `metadata-log[]` URIs in the current
+   `metadata.json` are rewritten as strings; the older `metadata.json`
+   files they name are not rewritten and still name the source. Flag
+   `--current-snapshot-only` rewrites only the current snapshot's files
+   for speed: older snapshots, and any branch or tag that points at one,
+   still read manifest lists that name the source bucket.
 2. **`metadata-log` chain pointing at GC'd files**. We don't fail if a
    referenced previous metadata.json no longer exists; we rewrite the URI
    string and trust that engines tolerate missing historical files

@@ -1,6 +1,8 @@
 # Running bergrebase as a Kubernetes Job
 
-`bergrebase` is a stateless one-shot binary, run once per migration. The
+`bergrebase` is a one-shot binary, run once per migration. The only state it
+keeps is a record per table it is about to drop, in the target bucket (see
+[Failures and retries](#failures-and-retries)). The
 natural fit is a `batch/v1` Job kicked off by any orchestrator
 (controller, GitOps reconciler, ad-hoc operator script) after a bulk
 byte-copy Job (e.g. `rclone sync`, `aws s3 sync`, `mc mirror`) has
@@ -34,3 +36,26 @@ exposes:
 `bergrb` exits non-zero on any per-table failure, and when its final check finds
 a table that is not at the target. `--keep-going` only makes it try the remaining
 tables first. The structured JSON logs on stderr name the tables.
+
+## Failures and retries
+
+Both manifests set `backoffLimit: 0` and `restartPolicy: Never`: a failed run
+is not retried. Read its log, fix the cause, and start a new Job.
+
+On a catalog that does not honour register-with-overwrite (Polaris 1.4.0
+among them) `bergrb` swaps a table by dropping it and registering it again,
+and rolls back to the old location if the register fails. If the rollback
+fails too, or the pod is killed (OOM, eviction) between the drop and the
+register, the table is in no catalog listing. A run that started again on its
+own used to find nothing wrong and report `Succeeded`.
+
+Before every such drop `bergrb` prints the table and both metadata locations
+to stdout and writes them to `<target-prefix>_bergrb/dropped-tables/` in the
+target bucket, where a new pod finds them. It removes the record once the
+table is registered again. A run that finds a record for a table the catalog
+cannot load exits non-zero before doing anything else and prints how to
+register the table again. Once it is registered, at either location, the next
+run removes the record and carries on.
+
+The target credentials therefore need to list and delete objects under
+`_bergrb/` as well as read and write.

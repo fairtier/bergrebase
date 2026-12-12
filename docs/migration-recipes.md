@@ -85,6 +85,14 @@ not delete the source. A re-run keeps exiting non-zero while the check fails
   is **not atomic** and has a process-death window in which the table is
   unregistered — see [`design.md` D2](./design.md). `bergrb` logs a warning
   when it takes the fallback. Other catalogs are untested.
+- **On the fallback, read a failure before running again.** A register and
+  rollback that both fail, or a `bergrb` killed between the drop and the
+  register, leave a table in no catalog listing. `bergrb` prints each table to
+  stdout before dropping it and records it under
+  `<target-prefix>_bergrb/dropped-tables/` in the target bucket, so its target
+  credentials need to list and delete there too. While a recorded table does
+  not load, every run exits non-zero first thing and prints how to register it
+  again.
 
 ## 1. Same catalog, new bucket
 
@@ -121,8 +129,12 @@ bergrb \
 ```
 
 Re-running with the same flags is a no-op for tables already rebased
-(idempotent on the prefix check), so SIGKILL recovery is "run it
-again."
+(idempotent on the prefix check). After a failure, read it before running
+again. On the single-call swap a killed or failed run leaves every table
+registered, and running it again is the recovery. On the drop+register
+fallback it may have left a table dropped and not registered: the next run
+then exits non-zero, names the table and prints how to register it again.
+Register it, then run again.
 
 After the last table `bergrb` lists the selected tables again and exits non-zero
 if one is missing or not at the target. It can only check what the catalog shows
@@ -402,7 +414,9 @@ recipe instead.
   refs.** Idempotent for unchanged files (re-uploads bytes equal to
   what's already there), but not free for large tables with many
   snapshots. `--current-snapshot-only` reduces work at the cost of
-  losing time-travel on the clone.
+  losing time-travel on the clone: older snapshots, the branches and tags
+  that point at them, and the old `metadata.json` files in `metadata-log`
+  still read from the source bucket.
 - **Schema-version skew.** A `pg_dump` from `vX.Y` restored into
   `vX.Z` may need a schema migration on first start. Match versions
   or rehearse the upgrade.
@@ -571,7 +585,7 @@ continue at step 5.
 
 | What happened | What to do |
 |---|---|
-| `bergrb` was killed | Run it again with the same arguments. |
+| `bergrb` was killed | Run it again with the same arguments. Lakekeeper takes the single-call swap, so no table is left dropped. On a catalog that takes the drop+register fallback, the rerun exits non-zero if the kill left a table dropped and not registered: register it as printed, then run again. |
 | `bergrb` ran before step 6 | Every table fails with a 400 and stays where it was. Do step 6 and run it again. |
 | Validation says a file is missing | The copy is incomplete. `rclone copy --ignore-existing`, then run `bergrb` again. Never repeat a plain `rclone copy` once `bergrb` has run: it puts the old metadata back. |
 | Validation says something still points at the source prefix | A late write, or a plain re-copy. Go back, then start again at step 5. |
