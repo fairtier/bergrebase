@@ -829,35 +829,38 @@ func sliceEq(a, b []string) bool {
 	return true
 }
 
-// TestClient_SwapMetadataLocation_BareConflictNotCached: a 409 that does not
-// name AlreadyExistsException falls back for the swap at hand but does not
-// commit the rest of the run to drop+register.
-func TestClient_SwapMetadataLocation_BareConflictNotCached(t *testing.T) {
-	f := newFakeServer(t)
-	f.registerHandler = func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Query().Get("overwrite") == "true" {
-			http.Error(w, `{"error":{"message":"conflict","code":409}}`, http.StatusConflict)
-			return
-		}
-		w.WriteHeader(http.StatusOK)
-	}
-	c := New(Config{URI: f.srv.URL, Token: "t"})
-	id := catalog.Identifier{Namespace: []string{"db"}, Name: "orders"}
-	if err := c.SwapMetadataLocation(context.Background(), id, "s3://old/v1.metadata.json", "s3://new/v2.metadata.json"); err != nil {
-		t.Fatalf("Swap: %v", err)
-	}
-	want := []string{
-		"GET /v1/config",
-		"GET /v1/ws-001/namespaces/db/tables/orders",
-		"POST /v1/ws-001/namespaces/db/register",        // probe → bare 409
-		"DELETE /v1/ws-001/namespaces/db/tables/orders", // drop
-		"POST /v1/ws-001/namespaces/db/register",        // fallback register
-	}
-	if got := formatCalls(f.calls); !sliceEq(got, want) {
-		t.Errorf("call sequence:\n got=%v\nwant=%v", got, want)
-	}
-	if got := c.swapMode.Load(); got != swapModeUnknown {
-		t.Errorf("swapMode should stay unknown after a bare 409, got %d", got)
+// TestClient_SwapMetadataLocation_OtherConflictNeverDrops: a 409 that does
+// not name AlreadyExistsException is returned with the catalog untouched. A
+// CommitFailedException is a writer that committed while the register was in
+// flight; dropping then would lose that commit.
+func TestClient_SwapMetadataLocation_OtherConflictNeverDrops(t *testing.T) {
+	for name, body := range map[string]string{
+		"commit failed": `{"error":{"message":"Requirement failed: current metadata location changed","type":"CommitFailedException","code":409}}`,
+		"bare":          `conflict`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFakeServer(t)
+			f.registerHandler = func(w http.ResponseWriter, _ *http.Request) {
+				http.Error(w, body, http.StatusConflict)
+			}
+			c := New(Config{URI: f.srv.URL, Token: "t"})
+			id := catalog.Identifier{Namespace: []string{"db"}, Name: "orders"}
+			err := c.SwapMetadataLocation(context.Background(), id, "s3://old/v1.metadata.json", "s3://new/v2.metadata.json")
+			if err == nil || !strings.Contains(err.Error(), "atomic register") {
+				t.Fatalf("want the register error, got %v", err)
+			}
+			want := []string{
+				"GET /v1/config",
+				"GET /v1/ws-001/namespaces/db/tables/orders",
+				"POST /v1/ws-001/namespaces/db/register",
+			}
+			if got := formatCalls(f.calls); !sliceEq(got, want) {
+				t.Errorf("call sequence (no drop, no second register):\n got=%v\nwant=%v", got, want)
+			}
+			if got := c.swapMode.Load(); got != swapModeUnknown {
+				t.Errorf("swapMode should stay unknown after a 409 without AlreadyExistsException, got %d", got)
+			}
+		})
 	}
 }
 
@@ -912,10 +915,12 @@ type fakeJournal struct {
 	f          *fakeServer
 	failRecord bool
 	open       map[string]bool
+	uuid       string
 }
 
-func (j *fakeJournal) Dropping(_ context.Context, id catalog.Identifier, _, _ string) error {
+func (j *fakeJournal) Dropping(_ context.Context, id catalog.Identifier, tableUUID, _, _ string) error {
 	j.f.calls = append(j.f.calls, recordedCall{Method: "JOURNAL", Path: "dropping " + id.Name})
+	j.uuid = tableUUID
 	if j.failRecord {
 		return errors.New("bucket unreachable")
 	}
@@ -947,6 +952,9 @@ func TestClient_DropRegister_Journal(t *testing.T) {
 			f := newFakeServer(t)
 			f.disableAtomic = true
 			j := &fakeJournal{f: f, open: map[string]bool{}}
+			f.loadHandler = func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(`{"metadata-location":"s3://old/v1.metadata.json","metadata":{"table-uuid":"9c12d441-03fe-4693-9a96-a0705ddf69c1"}}`))
+			}
 			f.registerHandler = func(w http.ResponseWriter, r *http.Request) {
 				body, _ := io.ReadAll(r.Body)
 				switch {
@@ -971,6 +979,9 @@ func TestClient_DropRegister_Journal(t *testing.T) {
 			dropping, drop := slices.Index(calls, "JOURNAL dropping orders"), slices.Index(calls, "DELETE /v1/ws-001/namespaces/db/tables/orders")
 			if dropping < 0 || drop < 0 || dropping > drop {
 				t.Errorf("the record must precede the drop: %v", calls)
+			}
+			if j.uuid != "9c12d441-03fe-4693-9a96-a0705ddf69c1" {
+				t.Errorf("record carries table-uuid %q, want the one LoadTable returned", j.uuid)
 			}
 			if j.open["orders"] != tc.wantOpen {
 				t.Errorf("record open = %v, want %v; calls %v", j.open["orders"], tc.wantOpen, calls)

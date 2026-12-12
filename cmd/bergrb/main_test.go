@@ -165,6 +165,8 @@ type fakeCatalog struct {
 	// locations maps a qualified table name to its metadata location. A table
 	// without one fails to load.
 	locations map[string]string
+	// uuids maps a qualified table name to its table-uuid.
+	uuids map[string]string
 }
 
 func nsKey(ns catalog.Namespace) string { return strings.Join(ns, ".") }
@@ -186,7 +188,7 @@ func (f *fakeCatalog) LoadTable(_ context.Context, id catalog.Identifier) (*cata
 	if !ok {
 		return nil, errors.New("no such table")
 	}
-	return &catalog.Table{Identifier: id, MetadataLocation: loc}, nil
+	return &catalog.Table{Identifier: id, MetadataLocation: loc, TableUUID: f.uuids[qualifiedName(id)]}, nil
 }
 
 func (f *fakeCatalog) SwapMetadataLocation(_ context.Context, _ catalog.Identifier, _, _ string) error {

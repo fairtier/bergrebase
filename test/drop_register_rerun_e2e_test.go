@@ -3,6 +3,7 @@ package test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -18,6 +19,7 @@ import (
 	"github.com/fairtier/bergrebase/internal/catalog"
 	"github.com/fairtier/bergrebase/internal/catalog/rest"
 	"github.com/fairtier/bergrebase/internal/rewrite"
+	"github.com/fairtier/bergrebase/internal/storage"
 	"github.com/fairtier/bergrebase/test/harness"
 )
 
@@ -31,6 +33,8 @@ import (
 //  2. Run 2, the rerun a Job with retries used to make, finds nothing in the
 //     listing. It must still exit non-zero and print how to register the table.
 //  3. After the table is registered again by hand, run 3 completes the move.
+//     Its start check leaves the record alone (it is recent), but its own swap
+//     of the table writes the record again and removes it on success.
 func TestDropRegister_E2E_FailedSwapIsNotARerunSuccess(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping testcontainers stack test in short mode")
@@ -132,7 +136,7 @@ func TestDropRegister_E2E_FailedSwapIsNotARerunSuccess(t *testing.T) {
 	if err == nil {
 		t.Fatal("run 2: bergrb exited 0 while a table it dropped is missing from the catalog")
 	}
-	for _, want := range []string{"rerun." + tableName + " was dropped by bergrb", seed.MetadataURI, wantNewLoc} {
+	for _, want := range []string{"table rerun." + tableName + " (table-uuid ", "is not in the catalog", seed.MetadataURI, wantNewLoc} {
 		if !strings.Contains(out, want) {
 			t.Errorf("run 2: stdout lacks %q:\n%s", want, out)
 		}
@@ -162,5 +166,20 @@ func TestDropRegister_E2E_FailedSwapIsNotARerunSuccess(t *testing.T) {
 	}
 	if len(left) != 0 {
 		t.Errorf("drop records left after a complete move: %s", fmt.Sprint(left))
+	}
+}
+
+// TestStorage_E2E_ListMissingBucket: the dry run before a move to a bucket that
+// does not exist yet lists the journal there. The S3 server must report the
+// missing bucket in a way ListObjects recognises.
+func TestStorage_E2E_ListMissingBucket(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping testcontainers stack test in short mode")
+	}
+	ctx := context.Background()
+	s := harness.StartStack(ctx, t)
+	_, err := s.StorageClient().ListObjects(ctx, "s3://bucket-that-does-not-exist/iceberg/_bergrb/dropped-tables/")
+	if !errors.Is(err, storage.ErrNoSuchBucket) {
+		t.Fatalf("want storage.ErrNoSuchBucket, got %v", err)
 	}
 }

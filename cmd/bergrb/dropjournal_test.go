@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/fairtier/bergrebase/internal/catalog"
 	"github.com/fairtier/bergrebase/internal/catalog/rest"
@@ -78,6 +80,8 @@ func (m *memStore) DeleteObject(_ context.Context, uri string) error {
 	return nil
 }
 
+const tableUUID = "9c12d441-03fe-4693-9a96-a0705ddf69c1"
+
 // dropRegisterCatalog is a REST catalog that, like Polaris 1.4.0, does not
 // honour register-with-overwrite. It holds one table; failRegister makes every
 // plain register answer 503, as a catalog does while it restarts.
@@ -106,7 +110,7 @@ func (c *dropRegisterCatalog) serve(t *testing.T) *httptest.Server {
 				http.Error(w, `{"error":{"type":"NoSuchTableException","code":404}}`, http.StatusNotFound)
 				return
 			}
-			_, _ = io.WriteString(w, `{"metadata-location":"`+c.location+`","metadata":{}}`)
+			_, _ = io.WriteString(w, `{"metadata-location":"`+c.location+`","metadata":{"table-uuid":"`+tableUUID+`"}}`)
 		case r.Method == http.MethodDelete && r.URL.Path == "/v1/wh/namespaces/db/tables/orders":
 			c.location = ""
 			w.WriteHeader(http.StatusNoContent)
@@ -164,9 +168,11 @@ func TestMigrate_DroppedTableBlocksRerun(t *testing.T) {
 		sourcePrefix: "s3://old/", targetPrefix: "s3://new/",
 		namespace: "db", allTables: true, noValidate: true,
 	}
+	clock := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 	runOnce := func() (string, error) {
 		var out bytes.Buffer
 		journal := newDropJournal(store, cfg.targetPrefix, cfg.catalogURI, &out)
+		journal.now = func() time.Time { return clock }
 		client := rest.New(rest.Config{URI: srv.URL, Warehouse: "wh", Journal: journal})
 		engine := &rewrite.Engine{Source: store, Target: store, Opts: rewrite.Options{
 			Mapping: rewrite.PrefixMapping{Source: cfg.sourcePrefix, Target: cfg.targetPrefix},
@@ -200,9 +206,10 @@ func TestMigrate_DroppedTableBlocksRerun(t *testing.T) {
 		t.Errorf("run 2 must not touch the catalog, table is at %q", cat.location)
 	}
 
-	// The operator registers it at its old location; the next run clears the
-	// record and completes the move.
+	// The operator registers it at its old location; the next run, once the
+	// record is no longer recent, clears it and completes the move.
 	cat.set(oldLoc, false)
+	clock = clock.Add(recentRecord + time.Minute)
 	if _, err := runOnce(); err != nil {
 		t.Fatalf("run 3: %v", err)
 	}
@@ -222,10 +229,13 @@ func TestDropJournal_KilledAfterDrop(t *testing.T) {
 	var out bytes.Buffer
 	j := newDropJournal(store, "s3://new/", "https://catalog.example.com", &out)
 	id := catalog.Identifier{Namespace: []string{"a", "b"}, Name: "t/x"}
-	if err := j.Dropping(ctx, id, "s3://old/t/v1.metadata.json", "s3://new/t/v1.metadata.json"); err != nil {
+	clock := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	j.now = func() time.Time { return clock }
+	if err := j.Dropping(ctx, id, tableUUID, "s3://old/t/v1.metadata.json", "s3://new/t/v1.metadata.json"); err != nil {
 		t.Fatal(err)
 	}
 	captureLog(t)
+	clock = clock.Add(recentRecord + time.Minute)
 
 	cat := &fakeCatalog{} // the drop went through; nothing loads
 	out.Reset()
@@ -238,6 +248,7 @@ func TestDropJournal_KilledAfterDrop(t *testing.T) {
 
 	// Registered again by hand, at either location: accounted for, record gone.
 	cat.locations = map[string]string{"a.b.t/x": "s3://old/t/v1.metadata.json"}
+	cat.uuids = map[string]string{"a.b.t/x": tableUUID}
 	if err := j.check(ctx, cat); err != nil {
 		t.Fatalf("registered table still refused: %v", err)
 	}
@@ -259,8 +270,86 @@ func TestDropJournal_FailsClosed(t *testing.T) {
 	}
 
 	store = newMemStore()
+	store.listErr = fmt.Errorf("list: %w", storage.ErrNoSuchBucket)
+	if err := newDropJournal(store, "s3://new/", "", io.Discard).check(ctx, &fakeCatalog{}); err != nil {
+		t.Errorf("a bucket that does not exist holds no records, got %v", err)
+	}
+
+	store = newMemStore()
 	store.objects["s3://new/"+dropJournalDir+"x.json"] = []byte("not json")
 	if err := newDropJournal(store, "s3://new/", "", io.Discard).check(ctx, &fakeCatalog{}); !errors.Is(err, errDroppedTables) {
 		t.Errorf("an unreadable record must fail the check, got %v", err)
+	}
+}
+
+// TestDropJournal_Check covers when a record may go: only for the table it was
+// written for, and not while another run may be about to drop it.
+func TestDropJournal_Check(t *testing.T) {
+	const (
+		oldLoc  = "s3://old/db/orders/metadata/v1.metadata.json"
+		newLoc  = "s3://new/db/orders/metadata/v1.metadata.json"
+		later   = "s3://new/db/orders/metadata/v2.metadata.json"
+		otherID = "11111111-2222-3333-4444-555555555555"
+	)
+	id := catalog.Identifier{Namespace: []string{"db"}, Name: "orders"}
+	for name, tc := range map[string]struct {
+		age      time.Duration
+		recUUID  string
+		location string // "" means the table does not load
+		uuid     string
+		wantErr  bool
+		wantKept bool
+		wantOut  string
+		wantLog  string
+	}{
+		"registered again, then committed to": {age: time.Hour, recUUID: tableUUID, location: later, uuid: tableUUID},
+		"registered again without uuids":      {age: time.Hour, location: oldLoc},
+		"a new table under the name": {
+			age: time.Hour, recUUID: tableUUID, location: later, uuid: otherID,
+			wantErr: true, wantKept: true, wantOut: "a different table", wantLog: otherID,
+		},
+		"a new table, no uuids, elsewhere": {
+			age: time.Hour, location: "s3://new/db/orders/metadata/other.metadata.json",
+			wantErr: true, wantKept: true, wantOut: "a different table",
+		},
+		"recent, table loads": {age: time.Minute, recUUID: tableUUID, location: oldLoc, uuid: tableUUID, wantKept: true},
+		"recent, table gone": {
+			age: time.Minute, recUUID: tableUUID,
+			wantErr: true, wantKept: true, wantOut: oldLoc, wantLog: "another run may be swapping it",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			log := captureLog(t)
+			ctx := context.Background()
+			store := newMemStore()
+			var out bytes.Buffer
+			j := newDropJournal(store, "s3://new/", "https://catalog.example.com", &out)
+			clock := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+			j.now = func() time.Time { return clock }
+			if err := j.Dropping(ctx, id, tc.recUUID, oldLoc, newLoc); err != nil {
+				t.Fatal(err)
+			}
+			clock = clock.Add(tc.age)
+			out.Reset()
+
+			cat := &fakeCatalog{}
+			if tc.location != "" {
+				cat.locations = map[string]string{"db.orders": tc.location}
+				cat.uuids = map[string]string{"db.orders": tc.uuid}
+			}
+			err := j.check(ctx, cat)
+			if tc.wantErr != errors.Is(err, errDroppedTables) {
+				t.Errorf("check error = %v, want error %v", err, tc.wantErr)
+			}
+			if _, kept := store.objects[j.recordURI(id)]; kept != tc.wantKept {
+				t.Errorf("record kept = %v, want %v", kept, tc.wantKept)
+			}
+			if !strings.Contains(out.String(), tc.wantOut) {
+				t.Errorf("stdout lacks %q:\n%s", tc.wantOut, out.String())
+			}
+			if !strings.Contains(log.String(), tc.wantLog) {
+				t.Errorf("log lacks %q:\n%s", tc.wantLog, log.String())
+			}
+		})
 	}
 }

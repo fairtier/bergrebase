@@ -54,8 +54,12 @@ to stdout and writes them to `<target-prefix>_bergrb/dropped-tables/` in the
 target bucket, where a new pod finds them. It removes the record once the
 table is registered again. A run that finds a record for a table the catalog
 cannot load exits non-zero before doing anything else and prints how to
-register the table again. Once it is registered, at either location, the next
-run removes the record and carries on.
+register the table again. It does the same if a different table (another
+`table-uuid`) has taken the name meanwhile. Once the original table is
+registered again, at either location, the next run removes the record and
+carries on; a record younger than ten minutes is left in place, in case
+another run is about to drop that table. Rerun with the same target prefix
+until no record is left: records are kept under it.
 
 The target credentials therefore need to list and delete objects under
 `_bergrb/` as well as read and write.

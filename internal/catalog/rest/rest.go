@@ -70,9 +70,10 @@ type Config struct {
 // register and rollback, or a process killed in between, the catalog cannot
 // tell anyone that the table existed. The record must outlive the process.
 type DropJournal interface {
-	// Dropping records id with both metadata locations. It is called
-	// before the drop and must return only once the record is durable.
-	Dropping(ctx context.Context, id catalog.Identifier, oldLocation, newLocation string) error
+	// Dropping records id with its table-uuid (empty if the catalog did
+	// not return one) and both metadata locations. It is called before the
+	// drop and must return only once the record is durable.
+	Dropping(ctx context.Context, id catalog.Identifier, tableUUID, oldLocation, newLocation string) error
 	// Registered removes the record once id is registered again, at
 	// either location.
 	Registered(ctx context.Context, id catalog.Identifier) error
@@ -278,23 +279,16 @@ func (e *httpError) Error() string { return e.text }
 // overwrite gets from a server that ignores `overwrite` and treats the call
 // as a plain register.
 //
-// A 409 alone is not enough: it is also the answer to a commit conflict and
-// whatever else a server or a proxy in front of it maps to Conflict. See
-// isBareConflict.
+// A 409 alone is not enough: it is also the answer to a commit conflict
+// (CommitFailedException) and to whatever else a server or a proxy in front
+// of it maps to Conflict. Such a 409 must not lead to a drop: see
+// SwapMetadataLocation.
 func isAlreadyExists(err error) bool {
 	var herr *httpError
 	if !errors.As(err, &herr) {
 		return false
 	}
 	return herr.Status >= 400 && herr.Status < 500 && strings.Contains(herr.Body, "AlreadyExistsException")
-}
-
-// isBareConflict reports whether err is a 409 that does not say why. It
-// still falls back for the swap at hand, but it is not evidence enough to
-// take drop+register for every table that follows.
-func isBareConflict(err error) bool {
-	var herr *httpError
-	return errors.As(err, &herr) && herr.Status == http.StatusConflict
 }
 
 // rejectsOverwrite reports whether err is an HTTP 400 that names `overwrite`:
@@ -459,6 +453,7 @@ func (c *Client) LoadTable(ctx context.Context, id catalog.Identifier) (*catalog
 		MetadataLocation string `json:"metadata-location"`
 		Metadata         struct {
 			CurrentSnapshotID *int64 `json:"current-snapshot-id,omitempty"`
+			TableUUID         string `json:"table-uuid"`
 		} `json:"metadata"`
 	}
 	var resp loadResponse
@@ -472,6 +467,7 @@ func (c *Client) LoadTable(ctx context.Context, id catalog.Identifier) (*catalog
 		Identifier:        id,
 		MetadataLocation:  resp.MetadataLocation,
 		CurrentSnapshotID: resp.Metadata.CurrentSnapshotID,
+		TableUUID:         resp.Metadata.TableUUID,
 	}, nil
 }
 
@@ -525,7 +521,7 @@ func (c *Client) SwapMetadataLocation(ctx context.Context, id catalog.Identifier
 		}
 		return nil
 	case swapModeDropRegister:
-		return c.swapByDropRegister(ctx, id, oldLocation, newLocation)
+		return c.swapByDropRegister(ctx, id, oldLocation, newLocation, current.TableUUID)
 	default: // swapModeUnknown — probe.
 		err := c.registerTable(ctx, id, newLocation, true)
 		if err == nil {
@@ -538,15 +534,19 @@ func (c *Client) SwapMetadataLocation(ctx context.Context, id catalog.Identifier
 			// rejected the duplicate. Cache that and fall back to
 			// drop+register for this swap.
 			c.swapMode.Store(swapModeDropRegister)
-			return c.swapByDropRegister(ctx, id, oldLocation, newLocation)
-		case isBareConflict(err), rejectsOverwrite(err, id, newLocation):
-			// Fall back for this swap, but don't cache the mode: a 409
-			// that does not say AlreadyExistsException, or one message
-			// naming overwrite, is thinner evidence.
-			return c.swapByDropRegister(ctx, id, oldLocation, newLocation)
+			return c.swapByDropRegister(ctx, id, oldLocation, newLocation, current.TableUUID)
+		case rejectsOverwrite(err, id, newLocation):
+			// Fall back for this swap, but don't cache the mode: one
+			// message is thinner evidence than AlreadyExistsException.
+			return c.swapByDropRegister(ctx, id, oldLocation, newLocation, current.TableUUID)
 		default:
 			// Real failure (auth, transport, a location the catalog
-			// cannot read or does not accept). Leave
+			// cannot read or does not accept), and any other 409. A
+			// 409 CommitFailedException means a writer committed while
+			// the register was in flight: dropping now would throw that
+			// commit away, and validation, which compares with bergrb's
+			// own location, would not notice. Left alone, the catalog
+			// keeps the commit and a rerun finds the moved pointer. Leave
 			// swapMode at unknown so the next swap can retry detection
 			// against a transient blip. Catalog is unchanged because the
 			// atomic call is the only write we attempted.
@@ -565,7 +565,7 @@ func (c *Client) SwapMetadataLocation(ctx context.Context, id catalog.Identifier
 // drop and the register would otherwise cancel both the register AND
 // the rollback, stranding the table unregistered until manual repair.
 // Once the drop has been issued the swap must run to a terminal state.
-func (c *Client) swapByDropRegister(ctx context.Context, id catalog.Identifier, oldLocation, newLocation string) error {
+func (c *Client) swapByDropRegister(ctx context.Context, id catalog.Identifier, oldLocation, newLocation, tableUUID string) error {
 	// Generous bound: three HTTP calls, each capped by the transport's
 	// own timeout (30s default).
 	swapCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Minute)
@@ -577,7 +577,7 @@ func (c *Client) swapByDropRegister(ctx context.Context, id catalog.Identifier, 
 	// Recorded before the drop: from the drop on, the catalog no longer
 	// knows the table, and this record is what a later run finds it by.
 	if c.cfg.Journal != nil {
-		if err := c.cfg.Journal.Dropping(swapCtx, id, oldLocation, newLocation); err != nil {
+		if err := c.cfg.Journal.Dropping(swapCtx, id, tableUUID, oldLocation, newLocation); err != nil {
 			return fmt.Errorf("rest: record %s before dropping it (not dropped): %w", qualifiedName(id), err)
 		}
 	}

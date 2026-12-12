@@ -91,8 +91,10 @@ not delete the source. A re-run keeps exiting non-zero while the check fails
   stdout before dropping it and records it under
   `<target-prefix>_bergrb/dropped-tables/` in the target bucket, so its target
   credentials need to list and delete there too. While a recorded table does
-  not load, every run exits non-zero first thing and prints how to register it
-  again.
+  not load, or a different table has taken its name, every run exits non-zero
+  first thing and prints how to register it again. Rerun with the same
+  `--target-prefix` until no record is left: records are kept under it, and a
+  run with another target prefix does not see them.
 
 ## 1. Same catalog, new bucket
 

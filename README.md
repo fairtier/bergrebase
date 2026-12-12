@@ -297,9 +297,11 @@ caller's responsibility — bergrebase doesn't take catalog locks.
   registered again by hand. "Run it again" is not the recovery: **read the
   failure first.** To make that hard to miss, `bergrb` prints the table and
   both metadata locations to stdout before each drop and writes them to
-  `<target-prefix>_bergrb/dropped-tables/`. Every run checks those records
-  first and, while a recorded table does not load, exits non-zero without
-  doing anything else and prints how to register it again. The shipped
+  `<target-prefix>_bergrb/dropped-tables/`, with its `table-uuid`. Every run
+  checks those records first and, while a recorded table does not load or a
+  different table has taken its name, exits non-zero without doing anything
+  else and prints how to register it again. Rerun with the same
+  `--target-prefix` until no record is left. The shipped
   Kubernetes Jobs do not retry (`backoffLimit: 0`). The single-call path is
   unaffected.
 

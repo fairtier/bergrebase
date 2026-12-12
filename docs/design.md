@@ -128,12 +128,17 @@ The Iceberg REST OpenAPI doesn't encode query-string capabilities in
 auto-detects on the first swap: try `register?overwrite=true`; on 2xx
 cache `swapMode=atomic`; on a 4xx whose body names `AlreadyExistsException`
 cache `swapMode=drop+register` (a server that ignores the query parameter
-treats the call as a duplicate registration); on a 409 that does not say
-`AlreadyExistsException`, or a 400 that names `overwrite` once the table's
-name, namespace and the new location with its parents (the target prefix
-among them) are taken out of the message, fall back for that swap only; on any other error, including any
-other 400, propagate with the catalog untouched and without poisoning the
-cache (transient errors retry detection on the next swap). A 400 about the
+treats the call as a duplicate registration); on a 400 that names
+`overwrite` once the table's name, namespace and the new location with its
+parents (the target prefix among them) are taken out of the message, fall
+back for that swap only; on any other error, including any other 400 and
+any 409 that does not name `AlreadyExistsException`, propagate with the
+catalog untouched and without poisoning the cache (transient errors retry
+detection on the next swap). A 409 `CommitFailedException` is a writer that
+committed while the register was in flight: a drop then would throw that
+commit away, and validation, which compares against bergrb's own location,
+would pass. Left alone, the catalog keeps the commit and a rerun sees the
+moved pointer. A 400 about the
 new location must never reach the fallback: when the catalog already stands
 on the new bucket it refuses the old location as well, so the drop could not
 be rolled back. The pre-swap `LoadTable` drift check runs before
@@ -164,13 +169,29 @@ The table is then in no listing, so a rerun's selection and its final
 check cannot see it, and used to exit 0. Before each drop `bergrb`
 therefore prints the table and both metadata locations to stdout and
 writes them to `<target-prefix>_bergrb/dropped-tables/` (one object per
-table). It deletes the record once the table is registered again, at
-either location. Every run, dry runs included, reads the records first:
-a recorded table that loads is accounted for and its record is removed;
-one that does not makes the run exit non-zero before it does anything
-else, with the `register` call to put it back on stdout. The same check
-runs again after the last table. A record that cannot be written means
-no drop. The record lives in the target bucket because nothing else is
+table), with the table's `table-uuid` from the pre-swap `LoadTable`. It
+deletes the record once the table is registered again, at either
+location. Every run, dry runs included, reads the records first:
+
+- The recorded table loads under its name, told by its `table-uuid` (by
+  the two recorded locations only if either side has no uuid; a commit
+  after it was registered again moves the location): accounted for, and
+  the record is removed — unless it is younger than ten minutes. A
+  concurrent run may have written it a moment before its own drop, and
+  removing it then would leave that drop unrecorded. A swap ends within
+  three minutes, so an older record belongs to no running swap.
+- A different table under the name (a writer's create-if-missing after
+  the drop): the dropped table is still in no catalog. Reported, and the
+  run fails.
+- Nothing loads: reported, and the run fails, recent or not.
+
+A failing check makes the run exit non-zero before it does anything
+else, with the `register` call to put the table back on stdout. The same
+check runs again after the last table. A record that cannot be written
+means no drop. A target bucket that does not exist holds no records (the
+dry run before a move to a new bucket). Records are only found under the
+target prefix they were written to, so a rerun has to use the same
+`--target-prefix` until none is left. The record lives in the target bucket because nothing else is
 both writable by every run and outlives the pod: the Kubernetes Jobs
 start a fresh pod per attempt, and a catalog-side marker would need
 namespace-property grants the swap does not otherwise need. The Jobs do

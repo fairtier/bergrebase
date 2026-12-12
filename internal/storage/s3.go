@@ -18,6 +18,8 @@ import (
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go"
 )
 
 // Config is the S3 client configuration for a single side of the
@@ -198,6 +200,9 @@ func (c *Client) ListObjects(ctx context.Context, prefix string) ([]string, erro
 	for pages.HasMorePages() {
 		page, err := pages.NextPage(ctx)
 		if err != nil {
+			if isNoSuchBucket(err) {
+				return nil, fmt.Errorf("storage: list %s: %w: %w", prefix, ErrNoSuchBucket, err)
+			}
 			return nil, fmt.Errorf("storage: list %s: %w", prefix, err)
 		}
 		for _, obj := range page.Contents {
@@ -266,3 +271,18 @@ var _ interface {
 // SDK errors today; this sentinel exists so future implementations
 // (filesystem, in-memory) can satisfy a uniform contract.
 var ErrNotFound = errors.New("storage: object not found")
+
+// ErrNoSuchBucket is wrapped into ListObjects's error when the bucket does
+// not exist.
+var ErrNoSuchBucket = errors.New("storage: no such bucket")
+
+// isNoSuchBucket reports whether err is the S3 NoSuchBucket error, typed or
+// as a bare error code (some S3-compatible servers only send the code).
+func isNoSuchBucket(err error) bool {
+	var typed *types.NoSuchBucket
+	if errors.As(err, &typed) {
+		return true
+	}
+	var api smithy.APIError
+	return errors.As(err, &api) && api.ErrorCode() == "NoSuchBucket"
+}
