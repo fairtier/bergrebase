@@ -220,6 +220,7 @@ func run(ctx context.Context, cfg *config) error {
 	})
 
 	journal := newDropJournal(target, cfg.targetPrefix, cfg.catalogURI, os.Stdout)
+	journal.dryRun = cfg.dryRun
 	cat := rest.New(rest.Config{
 		URI:       cfg.catalogURI,
 		Warehouse: cfg.catalogWarehouse,

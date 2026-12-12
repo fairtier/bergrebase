@@ -188,8 +188,10 @@ location. Every run, dry runs included, reads the records first:
 A failing check makes the run exit non-zero before it does anything
 else, with the `register` call to put the table back on stdout. The same
 check runs again after the last table. A record that cannot be written
-means no drop. A target bucket that does not exist holds no records (the
-dry run before a move to a new bucket). Records are only found under the
+means no drop. A dry run counts a target bucket that does not exist as
+holding no records (the dry run before a move to a new bucket); a live run
+fails, because a mistyped `--target-endpoint` answers the same and would
+hide a dropped table. Records are only found under the
 target prefix they were written to, so a rerun has to use the same
 `--target-prefix` until none is left. The record lives in the target bucket because nothing else is
 both writable by every run and outlives the pod: the Kubernetes Jobs

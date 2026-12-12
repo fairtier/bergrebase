@@ -70,6 +70,10 @@ type dropJournal struct {
 	catalogURI string
 	out        io.Writer
 	now        func() time.Time
+	// dryRun lets a missing target bucket count as holding no records. A
+	// live run must not: a mistyped --target-endpoint also answers
+	// NoSuchBucket, and would hide a table an earlier run dropped.
+	dryRun bool
 }
 
 func newDropJournal(store journalStore, targetPrefix, catalogURI string, out io.Writer) *dropJournal {
@@ -129,9 +133,11 @@ var errDroppedTables = errors.New("tables dropped by bergrb are missing from the
 func (j *dropJournal) check(ctx context.Context, cat catalog.Catalog) error {
 	uris, err := j.store.ListObjects(ctx, j.dir)
 	switch {
-	case errors.Is(err, storage.ErrNoSuchBucket):
-		// A bucket that does not exist yet holds no records: the dry run
-		// before a move to a new bucket.
+	case errors.Is(err, storage.ErrNoSuchBucket) && j.dryRun:
+		// The dry run before a move to a bucket that does not exist yet.
+		// It drops nothing, so it cannot hide a dropped table; the live
+		// run that follows checks again and fails closed.
+		slog.Warn("target bucket does not exist; a dry run counts that as no drop records", "records", j.dir)
 		return nil
 	case err != nil:
 		return fmt.Errorf("list the records of tables dropped by earlier runs (%s): %w", j.dir, err)

@@ -269,10 +269,17 @@ func TestDropJournal_FailsClosed(t *testing.T) {
 		t.Error("a list error must fail the check")
 	}
 
+	// A missing bucket: no records for a dry run, before the new bucket
+	// exists. A live run fails closed: a mistyped endpoint looks the same.
 	store = newMemStore()
 	store.listErr = fmt.Errorf("list: %w", storage.ErrNoSuchBucket)
-	if err := newDropJournal(store, "s3://new/", "", io.Discard).check(ctx, &fakeCatalog{}); err != nil {
-		t.Errorf("a bucket that does not exist holds no records, got %v", err)
+	dry := newDropJournal(store, "s3://new/", "", io.Discard)
+	dry.dryRun = true
+	if err := dry.check(ctx, &fakeCatalog{}); err != nil {
+		t.Errorf("dry run: a bucket that does not exist holds no records, got %v", err)
+	}
+	if err := newDropJournal(store, "s3://new/", "", io.Discard).check(ctx, &fakeCatalog{}); !errors.Is(err, storage.ErrNoSuchBucket) {
+		t.Errorf("live run: a missing bucket must fail the check, got %v", err)
 	}
 
 	store = newMemStore()
