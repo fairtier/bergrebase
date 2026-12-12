@@ -106,7 +106,11 @@ changing rewrite logic.
    `register` with `overwrite` (query and body; atomic, Lakekeeper
    v0.12.4) and falls back to `DropTable(purge=false)` + `RegisterTable`,
    which is **not atomic** (Polaris 1.4.0); on register failure it must
-   roll back to the old pointer so reads keep working. Do not describe
+   roll back to the old pointer so reads keep working. Before that drop
+   it records the table (`rest.DropJournal`; `cmd/bergrb/dropjournal.go`
+   keeps it under `<target-prefix>_bergrb/dropped-tables/`), and every run
+   refuses to go on while a recorded table is missing from the catalog. A
+   new path that drops a table must record it first. Do not describe
    the swap as atomic without naming the path.
 
 ### Iceberg version scope (v1)

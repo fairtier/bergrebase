@@ -22,11 +22,16 @@ metadata:
   labels:
     app.kubernetes.io/name: bergrebase
 spec:
-  backoffLimit: 3
+  # No retries. A failed run must be read before it is run again: on a catalog
+  # without register-with-overwrite (Polaris 1.4.0) a failure can leave a table
+  # dropped and not registered again, and a retry that started on its own would
+  # leave nobody looking at the first failure. See "Failures and retries" in
+  # k8s/README.md.
+  backoffLimit: 0
   ttlSecondsAfterFinished: 86400
   template:
     spec:
-      restartPolicy: OnFailure
+      restartPolicy: Never
       containers:
         - name: rewriter
           image: ghcr.io/fairtier/bergrebase:v1.0.0

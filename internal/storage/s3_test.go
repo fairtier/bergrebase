@@ -1,6 +1,13 @@
 package storage
 
-import "testing"
+import (
+	"errors"
+	"fmt"
+	"testing"
+
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go"
+)
 
 func TestParseS3URI(t *testing.T) {
 	tests := []struct {
@@ -66,6 +73,24 @@ func TestParseS3URI(t *testing.T) {
 			}
 			if b != tt.bucket || k != tt.key {
 				t.Errorf("ParseS3URI(%q) = (%q, %q), want (%q, %q)", tt.in, b, k, tt.bucket, tt.key)
+			}
+		})
+	}
+}
+
+func TestIsNoSuchBucket(t *testing.T) {
+	for name, tc := range map[string]struct {
+		err  error
+		want bool
+	}{
+		"typed":      {fmt.Errorf("op: %w", &types.NoSuchBucket{}), true},
+		"code only":  {fmt.Errorf("op: %w", &smithy.GenericAPIError{Code: "NoSuchBucket"}), true},
+		"other code": {&smithy.GenericAPIError{Code: "AccessDenied"}, false},
+		"plain":      {errors.New("NoSuchBucket"), false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := isNoSuchBucket(tc.err); got != tc.want {
+				t.Errorf("isNoSuchBucket(%v) = %v, want %v", tc.err, got, tc.want)
 			}
 		})
 	}

@@ -35,6 +35,10 @@ type Table struct {
 	Identifier        Identifier
 	MetadataLocation  string
 	CurrentSnapshotID *int64
+	// TableUUID is the table-uuid from the table's metadata: what tells
+	// this table from another created later under the same name. Empty if
+	// the catalog did not return it.
+	TableUUID string
 }
 
 // Catalog is the swap surface the rewriter depends on. Read operations

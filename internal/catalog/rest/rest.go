@@ -20,8 +20,10 @@
 // `overwrite` from the body only); auto-detect on the first swap and fall
 // back to drop-without-purge + register otherwise (Polaris 1.4.0). The
 // fallback is NOT atomic: the table is unregistered between the two
-// calls. iceberg-go's full REST catalog ships its own client, but it
-// transitively pulls in arrow-go + parquet + substrait + grpc;
+// calls, and Config.Journal records it before the drop so that a later
+// run can find a table the fallback left unregistered. iceberg-go's full
+// REST catalog ships its own client, but it transitively pulls in
+// arrow-go + parquet + substrait + grpc;
 // bergrebase keeps its dependency surface small by speaking the REST
 // protocol directly.
 package rest
@@ -37,6 +39,7 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -54,6 +57,26 @@ type Config struct {
 	// HTTPClient overrides the default *http.Client used for transport.
 	// If nil a Client with a 30s timeout is constructed.
 	HTTPClient *http.Client
+
+	// Journal, if set, records every table before the drop+register
+	// fallback drops it. A table whose record cannot be written is not
+	// dropped.
+	Journal DropJournal
+}
+
+// DropJournal keeps a durable record of the tables the drop+register
+// fallback has dropped and not yet registered again. Between the drop and
+// the register the catalog has no entry for the table, so after a failed
+// register and rollback, or a process killed in between, the catalog cannot
+// tell anyone that the table existed. The record must outlive the process.
+type DropJournal interface {
+	// Dropping records id with its table-uuid (empty if the catalog did
+	// not return one) and both metadata locations. It is called before the
+	// drop and must return only once the record is durable.
+	Dropping(ctx context.Context, id catalog.Identifier, tableUUID, oldLocation, newLocation string) error
+	// Registered removes the record once id is registered again, at
+	// either location.
+	Registered(ctx context.Context, id catalog.Identifier) error
 }
 
 // Client implements catalog.Catalog over the Iceberg REST protocol.
@@ -175,7 +198,7 @@ func (c *Client) v1Path(segments ...string) (*url.URL, error) {
 		}
 		parts = append(parts, url.PathEscape(segment))
 	}
-	return c.baseURI.JoinPath(parts...), nil
+	return c.baseURI.JoinPath(parts...), nil //nolint:gosec,nolintlint // G125 (gosec from golangci-lint v2.16): hasDotElement guards this; nolintlint because v2.15 does not report it
 }
 
 // hasDotElement reports whether any slash-separated element of p is "." or
@@ -251,23 +274,21 @@ type httpError struct {
 func (e *httpError) Error() string { return e.text }
 
 // isAlreadyExists reports whether err is a REST catalog "table already
-// exists" rejection. The Iceberg REST spec marks this as
-// AlreadyExistsException; servers respond with 409 (the canonical mapping)
-// or sometimes a 4xx whose body carries the exception type. We use this
-// to detect that a register?overwrite=true call was treated as a plain
-// register by a server that doesn't honour the query parameter.
+// exists" rejection: a 4xx whose body names AlreadyExistsException, which
+// the Iceberg REST spec defines for it. That is what a register-with-
+// overwrite gets from a server that ignores `overwrite` and treats the call
+// as a plain register.
+//
+// A 409 alone is not enough: it is also the answer to a commit conflict
+// (CommitFailedException) and to whatever else a server or a proxy in front
+// of it maps to Conflict. Such a 409 must not lead to a drop: see
+// SwapMetadataLocation.
 func isAlreadyExists(err error) bool {
 	var herr *httpError
 	if !errors.As(err, &herr) {
 		return false
 	}
-	if herr.Status == http.StatusConflict {
-		return true
-	}
-	if herr.Status >= 400 && herr.Status < 500 && strings.Contains(herr.Body, "AlreadyExistsException") {
-		return true
-	}
-	return false
+	return herr.Status >= 400 && herr.Status < 500 && strings.Contains(herr.Body, "AlreadyExistsException")
 }
 
 // rejectsOverwrite reports whether err is an HTTP 400 that names `overwrite`:
@@ -280,17 +301,46 @@ func isAlreadyExists(err error) bool {
 // ones), and it refuses the old location too. Drop, register and rollback then
 // all "work" as designed and leave the table unregistered.
 //
-// quoted are names the server may repeat in its message, which do not count.
-func rejectsOverwrite(err error, quoted ...string) bool {
+// The server may repeat the table's name, its namespace and the location in
+// its message, and any of them may contain "overwrite". They are taken out
+// before searching, and so is every parent of the location, the bucket and the
+// target prefix among them.
+func rejectsOverwrite(err error, id catalog.Identifier, newLocation string) bool {
 	var herr *httpError
 	if !errors.As(err, &herr) || herr.Status != http.StatusBadRequest {
 		return false
 	}
 	body := herr.Body
-	for _, q := range quoted {
+	for _, q := range quotedNames(id, newLocation) {
 		body = strings.ReplaceAll(body, q, "") //nolint:forbidigo // an error message, not a URI
 	}
 	return strings.Contains(strings.ToLower(body), "overwrite")
+}
+
+// quotedNames lists what a server may quote of id and location in an error
+// message, longest first so a shorter name does not break up a longer one.
+func quotedNames(id catalog.Identifier, location string) []string {
+	names := []string{location, id.Name, strings.Join(id.Namespace, "."), qualifiedName(id)}
+	names = append(names, id.Namespace...)
+	// Every parent of the location: s3://b/wh/db/t/metadata/, s3://b/wh/db/t,
+	// ..., s3://b/, and the bucket alone.
+	scheme, rest, ok := strings.Cut(location, "://")
+	if ok {
+		elems := strings.Split(rest, "/")
+		for i := len(elems) - 1; i >= 1; i-- {
+			parent := scheme + "://" + strings.Join(elems[:i], "/")
+			names = append(names, parent+"/", parent)
+		}
+		names = append(names, elems[0])
+	}
+	var out []string
+	for _, n := range names {
+		if n != "" {
+			out = append(out, n)
+		}
+	}
+	slices.SortStableFunc(out, func(a, b string) int { return len(b) - len(a) })
+	return out
 }
 
 // ListNamespaces returns the immediate child namespaces of parent. A nil
@@ -403,6 +453,7 @@ func (c *Client) LoadTable(ctx context.Context, id catalog.Identifier) (*catalog
 		MetadataLocation string `json:"metadata-location"`
 		Metadata         struct {
 			CurrentSnapshotID *int64 `json:"current-snapshot-id,omitempty"`
+			TableUUID         string `json:"table-uuid"`
 		} `json:"metadata"`
 	}
 	var resp loadResponse
@@ -416,6 +467,7 @@ func (c *Client) LoadTable(ctx context.Context, id catalog.Identifier) (*catalog
 		Identifier:        id,
 		MetadataLocation:  resp.MetadataLocation,
 		CurrentSnapshotID: resp.Metadata.CurrentSnapshotID,
+		TableUUID:         resp.Metadata.TableUUID,
 	}, nil
 }
 
@@ -469,7 +521,7 @@ func (c *Client) SwapMetadataLocation(ctx context.Context, id catalog.Identifier
 		}
 		return nil
 	case swapModeDropRegister:
-		return c.swapByDropRegister(ctx, id, oldLocation, newLocation)
+		return c.swapByDropRegister(ctx, id, oldLocation, newLocation, current.TableUUID)
 	default: // swapModeUnknown — probe.
 		err := c.registerTable(ctx, id, newLocation, true)
 		if err == nil {
@@ -482,14 +534,19 @@ func (c *Client) SwapMetadataLocation(ctx context.Context, id catalog.Identifier
 			// rejected the duplicate. Cache that and fall back to
 			// drop+register for this swap.
 			c.swapMode.Store(swapModeDropRegister)
-			return c.swapByDropRegister(ctx, id, oldLocation, newLocation)
-		case rejectsOverwrite(err, newLocation, id.Name):
+			return c.swapByDropRegister(ctx, id, oldLocation, newLocation, current.TableUUID)
+		case rejectsOverwrite(err, id, newLocation):
 			// Fall back for this swap, but don't cache the mode: one
-			// message is thinner evidence than a 409.
-			return c.swapByDropRegister(ctx, id, oldLocation, newLocation)
+			// message is thinner evidence than AlreadyExistsException.
+			return c.swapByDropRegister(ctx, id, oldLocation, newLocation, current.TableUUID)
 		default:
 			// Real failure (auth, transport, a location the catalog
-			// cannot read or does not accept). Leave
+			// cannot read or does not accept), and any other 409. A
+			// 409 CommitFailedException means a writer committed while
+			// the register was in flight: dropping now would throw that
+			// commit away, and validation, which compares with bergrb's
+			// own location, would not notice. Left alone, the catalog
+			// keeps the commit and a rerun finds the moved pointer. Leave
 			// swapMode at unknown so the next swap can retry detection
 			// against a transient blip. Catalog is unchanged because the
 			// atomic call is the only write we attempted.
@@ -508,7 +565,7 @@ func (c *Client) SwapMetadataLocation(ctx context.Context, id catalog.Identifier
 // drop and the register would otherwise cancel both the register AND
 // the rollback, stranding the table unregistered until manual repair.
 // Once the drop has been issued the swap must run to a terminal state.
-func (c *Client) swapByDropRegister(ctx context.Context, id catalog.Identifier, oldLocation, newLocation string) error {
+func (c *Client) swapByDropRegister(ctx context.Context, id catalog.Identifier, oldLocation, newLocation, tableUUID string) error {
 	// Generous bound: three HTTP calls, each capped by the transport's
 	// own timeout (30s default).
 	swapCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Minute)
@@ -517,21 +574,45 @@ func (c *Client) swapByDropRegister(ctx context.Context, id catalog.Identifier, 
 	slog.Warn("catalog did not honour register-with-overwrite; swapping by drop + register, which is NOT atomic",
 		"table", qualifiedName(id), "new", newLocation)
 
+	// Recorded before the drop: from the drop on, the catalog no longer
+	// knows the table, and this record is what a later run finds it by.
+	if c.cfg.Journal != nil {
+		if err := c.cfg.Journal.Dropping(swapCtx, id, tableUUID, oldLocation, newLocation); err != nil {
+			return fmt.Errorf("rest: record %s before dropping it (not dropped): %w", qualifiedName(id), err)
+		}
+	}
+	// A failed drop keeps the record: the table may be gone even so (a
+	// timeout after the server acted). The next check settles it.
 	if err := c.dropTable(swapCtx, id); err != nil {
 		return fmt.Errorf("rest: drop %s: %w", qualifiedName(id), err)
 	}
 	if err := c.registerTable(swapCtx, id, newLocation, false); err != nil {
 		// Best-effort rollback. Failure here is reported alongside the
 		// original error so the operator knows the table is currently
-		// unregistered.
+		// unregistered, and the record stays.
 		if rbErr := c.registerTable(swapCtx, id, oldLocation, false); rbErr != nil {
-			return fmt.Errorf("rest: register %s -> %s failed: %w; rollback to %s also failed: %w",
-				qualifiedName(id), newLocation, err, oldLocation, rbErr)
+			return fmt.Errorf("rest: register %s -> %s failed: %w; rollback to %s also failed, so %s is NOT in the catalog: %w",
+				qualifiedName(id), newLocation, err, oldLocation, qualifiedName(id), rbErr)
 		}
+		c.registered(swapCtx, id)
 		return fmt.Errorf("rest: register %s -> %s failed (rolled back to %s): %w",
 			qualifiedName(id), newLocation, oldLocation, err)
 	}
+	c.registered(swapCtx, id)
 	return nil
+}
+
+// registered clears the journal record for id. A record that cannot be
+// cleared is harmless: the next check finds the table registered and clears
+// it then.
+func (c *Client) registered(ctx context.Context, id catalog.Identifier) {
+	if c.cfg.Journal == nil {
+		return
+	}
+	if err := c.cfg.Journal.Registered(ctx, id); err != nil {
+		slog.Warn("table is registered again, but its drop record could not be cleared; the next run clears it",
+			"table", qualifiedName(id), "err", err)
+	}
 }
 
 func (c *Client) dropTable(ctx context.Context, id catalog.Identifier) error {

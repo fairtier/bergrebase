@@ -212,10 +212,20 @@ that doesn't support `register?overwrite=true`). In that window the
 catalog has no entry for the table; the data files and rewritten
 metadata.json are intact in the target bucket, but `bergrb` cannot
 auto-recover because there is no `LoadTable` to read the previous
-pointer from. Operators must re-register the table manually using the
-new metadata location. Catalogs on the atomic register-with-overwrite
+pointer from. Operators must re-register the table manually, at the old
+or the new metadata location. Catalogs on the atomic register-with-overwrite
 path (Lakekeeper v0.12.4) are not affected — see design.md D2. Polaris 1.4.0
 takes the fallback.
+
+What is tested is that a rerun cannot hide it. `bergrb` records each table
+before the drop (design.md D2), and
+`TestDropRegister_E2E_FailedSwapIsNotARerunSuccess` runs the binary through a
+proxy that makes a real Lakekeeper refuse `overwrite` and answer 503 to every
+register: run 1 drops the table and exits 1, run 2 with a healthy catalog must
+still exit non-zero and print the table's metadata locations, and after the
+table is registered again run 3 completes the move. A kill between the drop
+and the register leaves the same record behind, which
+`TestDropJournal_KilledAfterDrop` covers without a process.
 
 ## CI
 

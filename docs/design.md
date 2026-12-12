@@ -126,12 +126,19 @@ When the catalog doesn't honour that, fall back to two-step, which is
 The Iceberg REST OpenAPI doesn't encode query-string capabilities in
 `/v1/config`'s `endpoints` list, so the rest client (`internal/catalog/rest`)
 auto-detects on the first swap: try `register?overwrite=true`; on 2xx
-cache `swapMode=atomic`; on 409 / `AlreadyExistsException` cache
-`swapMode=drop+register` (a server that ignores the query parameter
+cache `swapMode=atomic`; on a 4xx whose body names `AlreadyExistsException`
+cache `swapMode=drop+register` (a server that ignores the query parameter
 treats the call as a duplicate registration); on a 400 that names
-`overwrite` fall back for that swap only; on any other error, including any
-other 400, propagate with the catalog untouched and without poisoning the
-cache (transient errors retry detection on the next swap). A 400 about the
+`overwrite` once the table's name, namespace and the new location with its
+parents (the target prefix among them) are taken out of the message, fall
+back for that swap only; on any other error, including any other 400 and
+any 409 that does not name `AlreadyExistsException`, propagate with the
+catalog untouched and without poisoning the cache (transient errors retry
+detection on the next swap). A 409 `CommitFailedException` is a writer that
+committed while the register was in flight: a drop then would throw that
+commit away, and validation, which compares against bergrb's own location,
+would pass. Left alone, the catalog keeps the commit and a rerun sees the
+moved pointer. A 400 about the
 new location must never reach the fallback: when the catalog already stands
 on the new bucket it refuses the old location as well, so the drop could not
 be rolled back. The pre-swap `LoadTable` drift check runs before
@@ -152,11 +159,46 @@ atomic path eliminates that window entirely.
 table. The data files are intact (`purgeRequested=false`) and the new
 metadata.json is intact in object storage, but the catalog entry must
 be re-registered manually — `bergrb` cannot resume because it no
-longer has a `LoadTable` source of truth to compare against. The
-atomic register-with-overwrite path **does not** have this window.
-Operators on stacks that exercise the fallback (Polaris 1.4.0) should
-be aware that resume after process death may need manual intervention;
-prefer catalogs that support `register?overwrite=true`.
+longer has a `LoadTable` source of truth to compare against. A register
+and a rollback that both fail (two 5xx while the catalog restarts, or
+Polaris allowed-locations already trimmed to the new bucket) end the same
+way. The atomic register-with-overwrite path **does not** have this
+window; prefer catalogs that support `register?overwrite=true`.
+
+The table is then in no listing, so a rerun's selection and its final
+check cannot see it, and used to exit 0. Before each drop `bergrb`
+therefore prints the table and both metadata locations to stdout and
+writes them to `<target-prefix>_bergrb/dropped-tables/` (one object per
+table), with the table's `table-uuid` from the pre-swap `LoadTable`. It
+deletes the record once the table is registered again, at either
+location. Every run, dry runs included, reads the records first:
+
+- The recorded table loads under its name, told by its `table-uuid` (by
+  the two recorded locations only if either side has no uuid; a commit
+  after it was registered again moves the location): accounted for, and
+  the record is removed — unless it is younger than ten minutes. A
+  concurrent run may have written it a moment before its own drop, and
+  removing it then would leave that drop unrecorded. A swap ends within
+  three minutes, so an older record belongs to no running swap.
+- A different table under the name (a writer's create-if-missing after
+  the drop): the dropped table is still in no catalog. Reported, and the
+  run fails.
+- Nothing loads: reported, and the run fails, recent or not.
+
+A failing check makes the run exit non-zero before it does anything
+else, with the `register` call to put the table back on stdout. The same
+check runs again after the last table. A record that cannot be written
+means no drop. A dry run counts a target bucket that does not exist as
+holding no records (the dry run before a move to a new bucket); a live run
+fails, because a mistyped `--target-endpoint` answers the same and would
+hide a dropped table. Records are only found under the
+target prefix they were written to, so a rerun has to use the same
+`--target-prefix` until none is left. The record lives in the target bucket because nothing else is
+both writable by every run and outlives the pod: the Kubernetes Jobs
+start a fresh pod per attempt, and a catalog-side marker would need
+namespace-property grants the swap does not otherwise need. The Jobs do
+not retry on their own (`backoffLimit: 0`): a failure on this path has to
+be read before anything runs again.
 
 ### D3. Process bottom-up
 
@@ -279,10 +321,13 @@ or a one-off shell session.
 
 ## Edge cases & gotchas
 
-1. **Multiple snapshots / time travel**. Default: rewrite all snapshots in
-   `metadata.json` and the last K entries of `metadata-log[]` (K =
-   `write.metadata.previous-versions-max`, default 100). Flag
-   `--current-snapshot-only` opts into "lose time travel" for speed.
+1. **Multiple snapshots / time travel**. Default: rewrite every snapshot's
+   manifest list and manifests. The `metadata-log[]` URIs in the current
+   `metadata.json` are rewritten as strings; the older `metadata.json`
+   files they name are not rewritten and still name the source. Flag
+   `--current-snapshot-only` rewrites only the current snapshot's files
+   for speed: older snapshots, and any branch or tag that points at one,
+   still read manifest lists that name the source bucket.
 2. **`metadata-log` chain pointing at GC'd files**. We don't fail if a
    referenced previous metadata.json no longer exists; we rewrite the URI
    string and trust that engines tolerate missing historical files

@@ -76,7 +76,7 @@ func parseFlags() (*config, error) {
 	flag.Int64Var(&c.maxObjectSize, "max-object-size", 0, "cap in bytes on any single object read; 0 uses the default (256 MiB). Raise for very large metadata.json or position-delete files")
 
 	flag.BoolVar(&c.dryRun, "dry-run", false, "walk the metadata graph and report planned changes; no writes")
-	flag.BoolVar(&c.currentOnly, "current-snapshot-only", false, "skip historical snapshots (breaks time travel)")
+	flag.BoolVar(&c.currentOnly, "current-snapshot-only", false, "rewrite only the current snapshot: faster, but time travel, and branches or tags on older snapshots, keep reading the source bucket")
 	flag.BoolVar(&c.keepGoing, "keep-going", false, "continue past per-table failures")
 	flag.BoolVar(&c.noValidate, "no-validate", false, "skip post-migration LoadTable + HEAD validation")
 
@@ -190,12 +190,6 @@ func run(ctx context.Context, cfg *config) error {
 			"catalog_uri", cfg.catalogURI)
 	}
 
-	cat := rest.New(rest.Config{
-		URI:       cfg.catalogURI,
-		Warehouse: cfg.catalogWarehouse,
-		Token:     token,
-	})
-
 	sourceCreds, err := sideCredentials("SOURCE")
 	if err != nil {
 		return err
@@ -225,6 +219,15 @@ func run(ctx context.Context, cfg *config) error {
 		MaxObjectSize:   cfg.maxObjectSize,
 	})
 
+	journal := newDropJournal(target, cfg.targetPrefix, cfg.catalogURI, os.Stdout)
+	journal.dryRun = cfg.dryRun
+	cat := rest.New(rest.Config{
+		URI:       cfg.catalogURI,
+		Warehouse: cfg.catalogWarehouse,
+		Token:     token,
+		Journal:   journal,
+	})
+
 	engine := &rewrite.Engine{
 		Source: source,
 		Target: target,
@@ -236,6 +239,18 @@ func run(ctx context.Context, cfg *config) error {
 			CurrentSnapshotOnly: cfg.currentOnly,
 			DryRun:              cfg.dryRun,
 		},
+	}
+
+	return migrate(ctx, cfg, cat, engine, target, journal)
+}
+
+// migrate moves the selected tables. It refuses to start while a table an
+// earlier run dropped is missing from the catalog: that run may have exited 1,
+// but a rerun would otherwise find nothing wrong, since the catalog no longer
+// lists the table, and exit 0.
+func migrate(ctx context.Context, cfg *config, cat catalog.Catalog, engine *rewrite.Engine, target rewrite.Storage, journal *dropJournal) error {
+	if err := journal.check(ctx, cat); err != nil {
+		return err
 	}
 
 	batches, err := selectBatches(ctx, cat, cfg)
@@ -303,7 +318,7 @@ func run(ctx context.Context, cfg *config) error {
 	if cfg.dryRun {
 		return firstErr
 	}
-	return errors.Join(firstErr, checkComplete(ctx, cat, cfg, moved))
+	return errors.Join(firstErr, checkComplete(ctx, cat, cfg, moved), journal.check(ctx, cat))
 }
 
 // warnViews names the views in batches' namespaces, which bergrb leaves at the
