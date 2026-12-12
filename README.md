@@ -319,7 +319,9 @@ docker build -t bergrebase:dev .
 
 Go 1.26. The Docker build uses `CGO_ENABLED=0`, `GOAMD64=v3`, and a
 distroless nonroot final stage.
-Releases publish it for amd64 and arm64.
+Releases publish it for amd64 and arm64 as `ghcr.io/fairtier/bergrebase:<version>`
+and `:<major>.<minor>`, without a `v` (`1.3.0`, `1.3`), and moves `:latest`. Releases before 1.3.0
+are amd64 only.
 
 ## Running on Kubernetes
 

@@ -34,7 +34,7 @@ spec:
       restartPolicy: Never
       containers:
         - name: rewriter
-          image: ghcr.io/fairtier/bergrebase:v1.0.0
+          image: ghcr.io/fairtier/bergrebase:1.3.0
           args:
             - --catalog-uri=https://catalog.example.com/catalog       # CHANGE-ME
             - --catalog-warehouse=warehouse                            # CHANGE-ME

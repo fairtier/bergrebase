@@ -17,7 +17,7 @@ spec:
       restartPolicy: Never
       containers:
         - name: rewriter
-          image: ghcr.io/fairtier/bergrebase:v1.0.0
+          image: ghcr.io/fairtier/bergrebase:1.3.0
           args:
             - --catalog-uri=$(CATALOG_URI)
             - --catalog-warehouse=$(CATALOG_WAREHOUSE)
