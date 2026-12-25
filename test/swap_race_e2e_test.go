@@ -123,8 +123,12 @@ func TestMigrate_E2E_CommitDuringTheSwapIsReported(t *testing.T) {
 		"TARGET_AWS_ACCESS_KEY_ID="+s.MinIO.AccessKey,
 		"TARGET_AWS_SECRET_ACCESS_KEY="+s.MinIO.SecretKey,
 	)
-	cmd.Stdout = io.MultiWriter(&log, os.Stderr)
-	cmd.Stderr = io.MultiWriter(&log, os.Stderr)
+	// One writer for both streams: os/exec then copies them through one
+	// pipe and one goroutine. Two MultiWriters over the same buffer get a
+	// goroutine each, and those race on it.
+	out := io.MultiWriter(&log, os.Stderr)
+	cmd.Stdout = out
+	cmd.Stderr = out
 	runErr := cmd.Run()
 	if commitErr != nil {
 		t.Fatalf("the writer did not commit: %v\n%s", commitErr, log.String())
@@ -166,8 +170,8 @@ func TestMigrate_E2E_CommitDuringTheSwapIsReported(t *testing.T) {
 	log.Reset()
 	rerun := exec.CommandContext(ctx, bergrbBin, cmd.Args[1:]...)
 	rerun.Env = cmd.Env
-	rerun.Stdout = io.MultiWriter(&log, os.Stderr)
-	rerun.Stderr = io.MultiWriter(&log, os.Stderr)
+	rerun.Stdout = out
+	rerun.Stderr = out
 	if err := rerun.Run(); err == nil {
 		t.Fatalf("a rerun exited 0 with the overwritten commit unresolved:\n%s", log.String())
 	}
