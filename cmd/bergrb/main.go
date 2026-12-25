@@ -129,7 +129,15 @@ func (c *config) validate() error {
 			return errors.New("exactly one of --table or --all-tables is required")
 		}
 	}
-	if c.sourcePrefix == c.targetPrefix {
+	// bergrb reads and writes S3 only. s3a:// and s3n:// are the same
+	// locations as s3:// (rewrite.PrefixMapping), so the checks below
+	// compare by location, not by spelling.
+	for _, f := range [][2]string{{"--source-prefix", c.sourcePrefix}, {"--target-prefix", c.targetPrefix}} {
+		if scheme, _ := rewrite.SplitScheme(f[1]); !rewrite.IsS3Scheme(scheme) {
+			return fmt.Errorf("%s %q must start with s3://, s3a:// or s3n://", f[0], f[1])
+		}
+	}
+	if rewrite.SameLocation(c.sourcePrefix, c.targetPrefix) {
 		return errors.New("--source-prefix and --target-prefix must differ")
 	}
 	// A slash-less prefix also matches sibling paths ("s3://b/warehouse"
@@ -144,7 +152,7 @@ func (c *config) validate() error {
 	// Nested prefixes break idempotency: with the target under the
 	// source, every rewritten path still matches the source prefix and a
 	// re-run rewrites it again (s3://b/x/deep/deep/…).
-	if strings.HasPrefix(c.targetPrefix, c.sourcePrefix) || strings.HasPrefix(c.sourcePrefix, c.targetPrefix) {
+	if rewrite.HasLocationPrefix(c.targetPrefix, c.sourcePrefix) || rewrite.HasLocationPrefix(c.sourcePrefix, c.targetPrefix) {
 		return errors.New("--source-prefix and --target-prefix must not be nested one under the other")
 	}
 	if c.maxObjectSize < 0 {
@@ -372,7 +380,7 @@ func checkComplete(ctx context.Context, cat catalog.Catalog, cfg *config, moved 
 			case err != nil:
 				slog.Error("final check: cannot load table", "table", qualifiedName(id), "err", err)
 				bad++
-			case !strings.HasPrefix(tbl.MetadataLocation, cfg.targetPrefix):
+			case !rewrite.HasLocationPrefix(tbl.MetadataLocation, cfg.targetPrefix):
 				slog.Error("final check: table is not at the target",
 					"table", qualifiedName(id), "metadata_location", tbl.MetadataLocation)
 				bad++
@@ -520,7 +528,7 @@ func migrateOne(ctx context.Context, cat catalog.Catalog, engine *rewrite.Engine
 	// tables that already made it across. It still validates: an earlier run
 	// that swapped and then failed validation must not turn into exit 0 here,
 	// or an operator deletes the source with data files missing from the target.
-	if strings.HasPrefix(tbl.MetadataLocation, cfg.targetPrefix) {
+	if rewrite.HasLocationPrefix(tbl.MetadataLocation, cfg.targetPrefix) {
 		slog.Info("table already migrated; nothing to rewrite",
 			"table", qualifiedName(id), "metadata_location", tbl.MetadataLocation)
 		if cfg.noValidate {
@@ -549,7 +557,11 @@ func migrateOne(ctx context.Context, cat catalog.Catalog, engine *rewrite.Engine
 		return nil
 	}
 
-	if err := cat.SwapMetadataLocation(ctx, id, tbl.MetadataLocation, res.NewMetadataLocation); err != nil {
+	src, ok := engine.Source.(lister)
+	if !ok {
+		return fmt.Errorf("swap catalog pointer: source storage %T cannot list objects, so a concurrent commit would go unnoticed; not swapped", engine.Source)
+	}
+	if err := swapGuarded(ctx, cat, src, id, tbl.MetadataLocation, res.NewMetadataLocation); err != nil {
 		return fmt.Errorf("swap catalog pointer: %w", err)
 	}
 

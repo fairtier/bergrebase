@@ -140,7 +140,18 @@ TARGET_AWS_ACCESS_KEY_ID, TARGET_AWS_SECRET_ACCESS_KEY
 
 The target credentials need to read, write, list and delete: `bergrb` keeps a
 record of each table it drops under `<target-prefix>_bergrb/dropped-tables/`
-(see [Known limits](#known-limits)), and every run lists that place first.
+(see [Known limits](#known-limits)), and every run lists that place first. The
+source credentials need to read and list: `bergrb` lists each table's metadata
+directory on the source around the catalog swap, to notice a writer that
+committed during it (see [Concurrent writers](#concurrent-writers-must-be-paused)),
+and does not swap without that listing.
+
+Prefixes are `s3://`, `s3a://` or `s3n://`. The three name the same S3
+objects, and `bergrb` treats them so: a path that Spark wrote as
+`s3a://old-bucket/...` is rebased under `--source-prefix s3://old-bucket/` as
+well, keeping its own spelling (`s3a://new-bucket/...`), and validation flags
+a path left at the source whatever its spelling. The scheme is compared without
+regard to case; bucket and key are compared byte for byte.
 
 For full operational recipes — same-catalog bucket move, catalog swap
 with data in place (where you don't need `bergrebase`), catalog swap
@@ -189,7 +200,9 @@ that *isn't* a path.
    `RegisterTable`, which is not atomic. Before the drop, record the table
    and its old metadata location on stdout and in the target bucket. On
    register failure, roll the catalog pointer back to the old metadata
-   location so reads keep working.
+   location so reads keep working. Around the swap, list the table's
+   metadata directory on the source; a metadata file that appeared in
+   between fails the table (see [Concurrent writers](#concurrent-writers-must-be-paused)).
 8. **Validate.** `LoadTable` post-swap, confirm the snapshot ID matches,
    `HEAD` every live data and delete file of the current snapshot on the
    target and compare its size with the manifest, read every live
@@ -238,6 +251,25 @@ can only speak for the writers and catalogs it runs.
 Writers committing during a rebase create new snapshots that point at the
 old bucket and are missed by the rewriter. Pausing writers is the
 caller's responsibility — bergrebase doesn't take catalog locks.
+
+What `bergrb` does about a writer that was not paused:
+
+- A commit between `LoadTable` and the swap moves the pointer; the swap
+  reloads the table first and refuses (`ErrCatalogDrift`), changing nothing.
+- A commit that lands after that reload and before the register cannot be
+  refused: the REST `register` call has no precondition, and the commit
+  endpoint, which has, cannot set a metadata location. The register replaces
+  the commit and the catalog keeps no trace of it. The commit's metadata file
+  stays in storage, next to the one it replaced, so `bergrb` lists that
+  directory on the source before the swap and again after it. A metadata file
+  that appeared in between fails the table and the run (exit 1), naming the
+  file; the catalog is left at the new location. If the file is a commit,
+  register the table at it and run `bergrb` again with writers paused. It may
+  also be what a failed commit left behind, which `bergrb` cannot tell apart.
+- Not seen: a commit whose metadata file was written before the first listing
+  but reached the catalog after the reload (one catalog request wide), and one
+  that wrote its metadata somewhere else (a commit that also changes
+  `write.metadata.path`).
 
 ## Implemented in v1.0
 

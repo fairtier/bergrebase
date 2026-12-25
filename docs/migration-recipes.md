@@ -25,7 +25,10 @@ All five recipes assume:
 - **Both buckets are reachable** from the host running `bergrb`, with
   S3 credentials exported as `SOURCE_AWS_ACCESS_KEY_ID` /
   `SOURCE_AWS_SECRET_ACCESS_KEY` and `TARGET_AWS_*`. `bergrebase` talks
-  to S3 directly — it does not use catalog-vended credentials.
+  to S3 directly — it does not use catalog-vended credentials. The source
+  credentials must be allowed to list the source bucket: `bergrb` lists
+  each table's metadata directory around the swap to notice a commit the
+  swap may have replaced, and refuses to swap without it.
 - **Tables are V1, V2 (any delete shape), or V3 without deletion
   vectors.** V3 DV tables are refused with `ErrUnsupportedFeature`
   until the Puffin rewrite lands ([`puffin.md`](./puffin.md)). DuckDB

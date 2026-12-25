@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
@@ -276,7 +275,7 @@ func rewriteFilePathColumn(col *array.String, mapping PrefixMapping, mem memory.
 		case mapping.Matches(v):
 			bldr.Append(mapping.Apply(v))
 			changed = true
-		case strings.HasPrefix(v, mapping.Target):
+		case mapping.UnderTarget(v):
 			bldr.Append(v)
 		default:
 			return nil, false, fmt.Errorf("position-delete %s row %d: file_path %q matches neither source prefix %q nor target prefix %q",

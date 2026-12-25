@@ -188,7 +188,7 @@ func checkFile(ctx context.Context, target Storage, f liveFile, mapping PrefixMa
 // that also starts with Target is not stale: the library allows a target
 // nested under the source (the CLI refuses it).
 func stale(m PrefixMapping, uri string) bool {
-	return m.Matches(uri) && !strings.HasPrefix(uri, m.Target)
+	return m.Matches(uri) && !m.UnderTarget(uri)
 }
 
 // checkFiles runs checkFile over every file with bounded concurrency and

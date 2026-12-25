@@ -123,6 +123,45 @@ func TestValidate_AllNamespacesMatrix(t *testing.T) {
 			wantErr: "must not be nested",
 		},
 		{
+			// s3a:// is the same location as s3://: nested all the same.
+			name: "target nested under source through a scheme alias rejected",
+			mut: func(c *config) {
+				c.namespace = "db"
+				c.table = "orders"
+				c.sourcePrefix = "s3a://b/x/"
+				c.targetPrefix = "s3://b/x/deep/"
+			},
+			wantErr: "must not be nested",
+		},
+		{
+			name: "source and target equal but for the scheme's spelling rejected",
+			mut: func(c *config) {
+				c.namespace = "db"
+				c.table = "orders"
+				c.sourcePrefix = "s3n://b/x/"
+				c.targetPrefix = "S3://b/x/"
+			},
+			wantErr: "must differ",
+		},
+		{
+			name: "s3a prefixes accepted",
+			mut: func(c *config) {
+				c.namespace = "db"
+				c.table = "orders"
+				c.sourcePrefix = "s3a://a/"
+				c.targetPrefix = "s3a://b/"
+			},
+		},
+		{
+			name: "a prefix that is not S3 rejected",
+			mut: func(c *config) {
+				c.namespace = "db"
+				c.table = "orders"
+				c.targetPrefix = "gs://b/"
+			},
+			wantErr: "must start with s3://",
+		},
+		{
 			name: "negative max-object-size rejected",
 			mut: func(c *config) {
 				c.namespace = "db"

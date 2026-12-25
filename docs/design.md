@@ -144,6 +144,23 @@ on the new bucket it refuses the old location as well, so the drop could not
 be rolled back. The pre-swap `LoadTable` drift check runs before
 either path.
 
+Neither path is conditional on the metadata bergrb read. `register` has
+no precondition, and the commit endpoint (`POST .../tables/{table}`),
+which has requirements, has none on the metadata location and no update
+that sets it, so the drift check is a load-then-act: a commit that lands
+between the reload and the register is replaced, and the catalog keeps no
+trace of it. Its metadata file stays in storage next to the one it
+replaced, so `cmd/bergrb` (`swapGuarded`) lists the source directory of
+the old metadata location before the swap and after it. A metadata file
+that appeared in between fails the table, naming the file, with the
+catalog left at the new location: the file may be a commit the swap
+replaced or the remains of a failed one, and only the operator can say
+which. A listing that fails before the swap stops it. Not covered: a
+commit whose file was written before the first listing and that reached
+the catalog after the reload, and one that writes its metadata to another
+directory. `TestMigrate_E2E_CommitDuringTheSwapIsReported` commits through
+Lakekeeper while bergrb's register is in flight.
+
 Tested behaviour: Lakekeeper v0.12.4 takes the single-call path
 (`TestMigrateOne_E2E_Lakekeeper` asserts no DELETE); Polaris 1.4.0 does
 not honour `overwrite` and takes the fallback (`TestMigrateOne_E2E_Polaris`

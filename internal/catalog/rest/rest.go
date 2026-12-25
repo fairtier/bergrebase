@@ -490,7 +490,10 @@ var ErrCatalogDrift = errors.New("rest: catalog drifted since LoadTable; concurr
 // Before destroying the existing pointer, SwapMetadataLocation confirms
 // the catalog still resolves the table at oldLocation. If a writer
 // committed a snapshot since the caller's LoadTable, the pointer will
-// have moved and the swap is refused with ErrCatalogDrift.
+// have moved and the swap is refused with ErrCatalogDrift. That check is
+// load-then-act, not a compare-and-swap (the REST API offers none for the
+// metadata location): a commit landing between the reload and the register
+// is replaced. cmd/bergrb's swapGuarded reports one from storage.
 func (c *Client) SwapMetadataLocation(ctx context.Context, id catalog.Identifier, oldLocation, newLocation string) error {
 	if oldLocation == "" {
 		return errors.New("rest: SwapMetadataLocation: oldLocation must not be empty")
