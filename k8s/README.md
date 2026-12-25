@@ -1,8 +1,9 @@
 # Running bergrebase as a Kubernetes Job
 
 `bergrebase` is a one-shot binary, run once per migration. The only state it
-keeps is a record per table it is about to drop, in the target bucket (see
-[Failures and retries](#failures-and-retries)). The
+keeps is a record per table it is about to drop and one per catalog swap it
+has not finished checking, both in the target bucket (see
+[Failures and retries](#failures-and-retries) and [Credentials](#credentials)). The
 natural fit is a `batch/v1` Job kicked off by any orchestrator
 (controller, GitOps reconciler, ad-hoc operator script) after a bulk
 byte-copy Job (e.g. `rclone sync`, `aws s3 sync`, `mc mirror`) has
@@ -63,18 +64,20 @@ until no record is left: records are kept under it.
 
 ## Credentials
 
-The `bergrebase-creds` Secret carries two pairs of S3 keys, and each needs
-more than reading and writing:
+Besides the catalog token, the `bergrebase-creds` Secret carries two pairs of
+S3 keys, and each needs more than reading:
 
 - **Source: read and list.** Around each catalog swap `bergrb` lists the
   table's metadata directory in the source bucket, to notice a writer that
-  committed during the swap (see "Concurrent writers" in the
+  committed during the swap (see "Concurrent writers must be paused" in the
   [README](../README.md#concurrent-writers-must-be-paused)). Without list
   rights on the source bucket (`s3:ListBucket` on AWS) the listing fails and
-  `bergrb` does not swap: every table fails with its catalog entry
-  unchanged. Keys that worked with 1.3.0 may lack this; 1.4.0 is the first
+  `bergrb` does not swap: the table fails with its catalog entry unchanged
+  (its rewritten metadata stays in the target bucket) and the run stops, or
+  with `--keep-going` every table fails. Keys that worked with 1.3.0 may lack this; 1.4.0 is the first
   release that lists the source.
 - **Target: read, write, list and delete.** `bergrb` keeps its records under
   `<target-prefix>_bergrb/` (`dropped-tables/`, above, and
   `concurrent-commits/`, for the swap check), lists them at the start of every
-  run and deletes them once resolved.
+  run and deletes them once resolved. A concurrent-commit record that names
+  a file stays until you delete it.
