@@ -1,8 +1,8 @@
 # Running bergrebase as a Kubernetes Job
 
 `bergrebase` is a one-shot binary, run once per migration. The only state it
-keeps is a record per table it is about to drop and one per catalog swap it
-has not finished checking, both in the target bucket (see
+keeps is a record per table it is about to drop and one per catalog swap until
+its check is clean, both in the target bucket (see
 [Failures and retries](#failures-and-retries) and [Credentials](#credentials)). The
 natural fit is a `batch/v1` Job kicked off by any orchestrator
 (controller, GitOps reconciler, ad-hoc operator script) after a bulk
