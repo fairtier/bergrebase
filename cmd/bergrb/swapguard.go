@@ -82,7 +82,7 @@ func swapGuarded(ctx context.Context, cat catalog.Catalog, src lister, journal *
 	// is cancelled by SIGINT/SIGTERM.
 	checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
 	defer cancel()
-	if swapErr != nil && swapLeftCommitInPlace(checkCtx, cat, id, oldLocation, newLocation) {
+	if swapErr != nil && swapLeftCommitInPlace(checkCtx, cat, id, oldLocation) {
 		// Refused before any write (drift, a 409 on register): the catalog
 		// holds a later commit, so nothing was overwritten.
 		if err := journal.store.DeleteObject(checkCtx, uri); err != nil {
@@ -115,11 +115,15 @@ func swapGuarded(ctx context.Context, cat catalog.Catalog, src lister, journal *
 }
 
 // swapLeftCommitInPlace reports whether, after a failed swap, the catalog
-// points at neither location: a writer's commit is current, so the failed
-// swap overwrote nothing. Any doubt (a reload that fails) answers false.
-func swapLeftCommitInPlace(ctx context.Context, cat catalog.Catalog, id catalog.Identifier, oldLocation, newLocation string) bool {
+// points at a writer's commit in the source directory: the swap was refused
+// before it wrote (drift, a 409), so it overwrote nothing. A pointer anywhere
+// else answers false: one under the target means the register may have been
+// applied and its answer lost, and a later commit built on it. Any doubt (a
+// reload that fails) answers false too, and the source is listed.
+func swapLeftCommitInPlace(ctx context.Context, cat catalog.Catalog, id catalog.Identifier, oldLocation string) bool {
 	tbl, err := cat.LoadTable(ctx, id)
-	return err == nil && !rewrite.SameLocation(tbl.MetadataLocation, oldLocation) && !rewrite.SameLocation(tbl.MetadataLocation, newLocation)
+	return err == nil && !rewrite.SameLocation(tbl.MetadataLocation, oldLocation) &&
+		rewrite.SameLocation(metadataDir(tbl.MetadataLocation), metadataDir(oldLocation))
 }
 
 // appearedSince lists rec's metadata directory and returns the metadata files
@@ -257,10 +261,11 @@ func (j *dropJournal) checkRaces(ctx context.Context, src lister) error {
 				continue
 			}
 			if len(appeared) == 0 {
-				slog.Info("an earlier swap's check is finished: nothing appeared; removing its record", "table", table, "record", uri)
 				if j.dryRun {
+					slog.Info("an earlier swap's check is finished: nothing appeared; the live run removes its record", "table", table, "record", uri)
 					continue
 				}
+				slog.Info("an earlier swap's check is finished: nothing appeared; removing its record", "table", table, "record", uri)
 				if err := j.store.DeleteObject(ctx, uri); err != nil {
 					slog.Warn("cannot remove the record of a checked swap", "record", uri, "err", err)
 				}

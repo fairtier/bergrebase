@@ -161,8 +161,9 @@ listing shows nothing new; a run that dies or cannot list in between leaves
 it, and the next run finishes the check from the stored listing once the
 record is ten minutes old (younger, it may belong to a run still swapping:
 left alone, and counted as unresolved). A swap the catalog refused with the
-pointer at neither location (drift, a 409) overwrote nothing and removes its
-record. Dry runs report records and change none. A record
+pointer at another commit in the source directory (drift, a 409) overwrote
+nothing and removes its record; any other failed swap is checked like a
+successful one, since a register may be applied and its answer lost. Dry runs report records and change none. A record
 naming files makes every run with that target prefix refuse until the
 operator deletes it: a rerun would
 otherwise find the table at the target, validate bergrb's own metadata and

@@ -212,6 +212,25 @@ func TestSwapGuarded(t *testing.T) {
 		}
 	})
 
+	t.Run("a failed swap with the pointer under the target is still checked", func(t *testing.T) {
+		// The register was applied and its answer lost; a writer's commit C
+		// landed before it, and its next commit D is built on bergrb's
+		// metadata, under the target.
+		store := guardStore()
+		j := guardJournal(t)
+		const c = "s3://old/wh/db/orders/metadata/00002-c.metadata.json"
+		cat := &racingCatalog{location: guardOld, during: func() { store.objects[c] = []byte(`{}`) }}
+		cat.swapErr = errors.New("register: response lost")
+		cat.afterFail = "s3://new/wh/db/orders/metadata/00003-d.metadata.json"
+		err := swapGuarded(ctx, cat, store, j, id, guardOld, guardNew)
+		if !errors.Is(err, errConcurrentCommit) || !strings.Contains(err.Error(), c) {
+			t.Fatalf("want C reported, got %v", err)
+		}
+		if got := raceRecords(t, j); len(got) != 1 {
+			t.Errorf("want the record kept, got %v", got)
+		}
+	})
+
 	t.Run("a folder marker is not a record", func(t *testing.T) {
 		j := guardJournal(t)
 		_ = j.store.PutObject(ctx, j.raceDir(), nil)
