@@ -3,11 +3,12 @@
 ############################
 # Written literally in the builder FROM below, not held in an ARG: Dependabot's
 # docker ecosystem cannot bump a version interpolated from a build argument,
-# and with the literal tag it proposes each new Go release.
+# and with the literal tag it proposes the newest Go release, which can cross
+# a minor (1.26 to 1.27); then the README's and CLAUDE.md's "Go 1.26" move too.
 # Go 1.26.12: at or past 1.26.11, the first 1.26 patch release with the
 # net/http fix for GO-2026-6859 (MaxBytesReader header race). Keep it equal to
-# `toolchain go1.26.12` in go.mod: Dependabot's gomod ecosystem does not move
-# `go`/`toolchain`, so finish a Dependabot bump of this FROM by raising the
+# `toolchain go1.26.12` in go.mod: Dependabot's gomod ecosystem does not bump
+# `go`/`toolchain` on its own, so finish a Dependabot bump of this FROM by raising the
 # toolchain line in the same PR (CI resolves its toolchain from go.mod, so
 # until then it tests on the older release). The `go 1.26.3` directive stays
 # the minimum language version.
