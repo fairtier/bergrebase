@@ -13,6 +13,10 @@
 #     --from-literal=target-access-key-id=... \
 #     --from-literal=target-secret-access-key=...
 #
+# The source keys need read and list on the source bucket, the target keys
+# read, write, list and delete on the target: see "Credentials" in
+# k8s/README.md.
+#
 # For a templated, multi-environment setup see ./base/ (Kustomize).
 
 apiVersion: batch/v1
@@ -34,7 +38,7 @@ spec:
       restartPolicy: Never
       containers:
         - name: rewriter
-          image: ghcr.io/fairtier/bergrebase:1.3.0
+          image: ghcr.io/fairtier/bergrebase:1.4.0
           args:
             - --catalog-uri=https://catalog.example.com/catalog       # CHANGE-ME
             - --catalog-warehouse=warehouse                            # CHANGE-ME
