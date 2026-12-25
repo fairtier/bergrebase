@@ -594,7 +594,7 @@ continue at step 5.
 | `bergrb` ran before step 6 | Every table fails with a 400 and stays where it was. Do step 6 and run it again. |
 | Validation says a file is missing | The copy is incomplete. `rclone copy --ignore-existing`, then run `bergrb` again. Never repeat a plain `rclone copy` once `bergrb` has run: it puts the old metadata back. |
 | Validation says something still points at the source prefix | A late write, or a plain re-copy. Go back, then start again at step 5. |
-| "a writer wrote table metadata during the swap" | A writer committed while `bergrb` swapped the table, and the swap may have replaced the commit. The table is at the target; the named file is in the source bucket. If it is a commit, register the table at it (with overwrite, or drop without purge and register), then delete the record `bergrb` names under `<target-prefix>_bergrb/concurrent-commits/` and run again with writers paused. If it is not (the remains of a failed commit), just delete the record. Until the record is gone every run exits non-zero. |
+| "a writer wrote table metadata during the swap" | A writer committed while `bergrb` swapped the table, and the swap may have replaced the commit. The table is at the target; the named file is in the source bucket. If it is a commit, register the table at it (with overwrite, or drop without purge and register), then delete the record `bergrb` names under `<target-prefix>_bergrb/concurrent-commits/` and run again with writers paused. If it is not (the remains of a failed commit), just delete the record. Until the record is gone every run with the same `--target-prefix` exits non-zero. A run killed or interrupted after a swap leaves a record too; the next run finishes that check by itself. |
 
 #### Late writes
 

@@ -155,8 +155,12 @@ the old metadata location before the swap and after it. A metadata file
 that appeared in between fails the table, naming the file, with the
 catalog left at the new location: the file may be a commit the swap
 replaced or the remains of a failed one, and only the operator can say
-which. The finding is written under `<target-prefix>_bergrb/concurrent-commits/`
-and every run refuses until the operator deletes it: a rerun would
+which. The check is recorded under `<target-prefix>_bergrb/concurrent-commits/`
+before the swap, with the first listing, and removed only when the second
+listing shows nothing new; a run that dies or cannot list in between leaves
+it, and the next run finishes the check from the stored listing. A record
+naming files makes every run with that target prefix refuse until the
+operator deletes it: a rerun would
 otherwise find the table at the target, validate bergrb's own metadata and
 exit 0, and the commit would go with the source bucket. A listing that fails before the swap stops it. Not covered: a
 commit whose file was written before the first listing and that reached

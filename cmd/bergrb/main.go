@@ -259,7 +259,8 @@ func run(ctx context.Context, cfg *config) error {
 func migrate(ctx context.Context, cfg *config, cat catalog.Catalog, engine *rewrite.Engine, target rewrite.Storage, journal *dropJournal) error {
 	// A race record means an earlier swap may have overwritten a commit; a
 	// rerun would find the table at the target and exit 0.
-	if err := errors.Join(journal.check(ctx, cat), journal.checkRaces(ctx)); err != nil {
+	src, _ := engine.Source.(lister)
+	if err := errors.Join(journal.check(ctx, cat), journal.checkRaces(ctx, src)); err != nil {
 		return err
 	}
 
@@ -328,7 +329,7 @@ func migrate(ctx context.Context, cfg *config, cat catalog.Catalog, engine *rewr
 	if cfg.dryRun {
 		return firstErr
 	}
-	return errors.Join(firstErr, checkComplete(ctx, cat, cfg, moved), journal.check(ctx, cat), journal.checkRaces(ctx))
+	return errors.Join(firstErr, checkComplete(ctx, cat, cfg, moved), journal.check(ctx, cat), journal.checkRaces(ctx, src))
 }
 
 // warnViews names the views in batches' namespaces, which bergrb leaves at the

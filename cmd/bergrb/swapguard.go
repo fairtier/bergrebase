@@ -43,8 +43,16 @@ type lister interface {
 // committing to this table during the swap: the swap is reported as failed,
 // naming the file, and the catalog is left at newLocation for the operator to
 // decide (the file may be a commit the swap overwrote, or the leftover of a
-// commit that failed). The decision is recorded (dropJournal.recordRace), and
-// every later run refuses until the operator deletes the record.
+// commit that failed).
+//
+// The check is recorded before the swap, as the drop journal records a drop:
+// a record holding the first listing is written under the target prefix, and
+// no record, no swap. It is removed only once the second listing shows
+// nothing new. A run that dies, is interrupted or cannot list after the swap
+// leaves it, and the next run finishes the check from the stored listing
+// (checkRaces); a record naming new files stays until the operator deletes
+// it. Without that, a rerun would find the table at the target, validate
+// bergrb's own metadata and exit 0, and the commit would go with the source.
 //
 // It cannot see a commit whose metadata file was written before the first
 // listing but which reached the catalog after the reload (a window of one
@@ -53,43 +61,67 @@ type lister interface {
 // swap and commits after it (its commit lands on bergrb's metadata, and only a
 // later run's validation sees its snapshot under the source). Writers must
 // still be paused.
-//
-// A listing that fails before the swap stops the swap: without it, a
-// concurrent commit would go unnoticed.
 func swapGuarded(ctx context.Context, cat catalog.Catalog, src lister, journal *dropJournal, id catalog.Identifier, oldLocation, newLocation string) error {
 	dir := metadataDir(oldLocation)
 	before, err := listMetadataFiles(ctx, src, dir)
 	if err != nil {
 		return fmt.Errorf("list %s before the swap, to notice a concurrent commit (the source credentials need to list the bucket); not swapped: %w", dir, err)
 	}
-	if err := cat.SwapMetadataLocation(ctx, id, oldLocation, newLocation); err != nil {
-		return err
+	rec := raceRecord{
+		Namespace: id.Namespace, Name: id.Name,
+		OldMetadataLocation: oldLocation, NewMetadataLocation: newLocation,
+		Before: before, RecordedAt: journal.now().UTC(),
 	}
-	after, err := listMetadataFiles(ctx, src, dir)
+	uri, err := journal.putRace(ctx, rec)
 	if err != nil {
-		return fmt.Errorf("swapped %s to %s, but could not list %s again to check for a concurrent commit: %w",
-			qualifiedName(id), newLocation, dir, err)
+		return fmt.Errorf("record the swap of %s before making it; not swapped: %w", qualifiedName(id), err)
+	}
+	swapErr := cat.SwapMetadataLocation(ctx, id, oldLocation, newLocation)
+
+	// From here the check must end, or its record must stay: the caller's ctx
+	// is cancelled by SIGINT/SIGTERM.
+	checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
+	defer cancel()
+	appeared, err := appearedSince(checkCtx, src, rec)
+	if err != nil {
+		return errors.Join(swapErr, fmt.Errorf("could not list %s again after swapping %s, so a concurrent commit may have been overwritten; %s stays and the next run checks again: %w",
+			dir, qualifiedName(id), uri, err))
+	}
+	if len(appeared) == 0 {
+		if err := journal.store.DeleteObject(checkCtx, uri); err != nil {
+			slog.Warn("the swap was checked and nothing appeared, but its record could not be removed; the next run checks again and removes it",
+				"table", qualifiedName(id), "record", uri, "err", err)
+		}
+		return swapErr
+	}
+	rec.Appeared = appeared
+	if _, err := journal.putRace(checkCtx, rec); err != nil {
+		slog.Error("could not write what appeared into the swap's record; the record stays and the next run finds the files again",
+			"record", uri, "err", err)
+	}
+	return errors.Join(swapErr, fmt.Errorf("%w: %s appeared next to %s while the catalog was swapped to %s. "+
+		"If it is a commit, the swap overwrote it: point the table at it (register with overwrite, or drop without purge and register) and run bergrb again with writers paused. "+
+		"Recorded in %s; every run with this --target-prefix refuses until it is deleted",
+		errConcurrentCommit, strings.Join(appeared, ", "), oldLocation, newLocation, uri))
+}
+
+// appearedSince lists rec's metadata directory and returns the metadata files
+// that are not in rec.Before.
+func appearedSince(ctx context.Context, src lister, rec raceRecord) ([]string, error) {
+	if src == nil {
+		return nil, errors.New("the source storage cannot list objects")
+	}
+	after, err := listMetadataFiles(ctx, src, metadataDir(rec.OldMetadataLocation))
+	if err != nil {
+		return nil, err
 	}
 	var appeared []string
 	for _, uri := range after {
-		if !slices.ContainsFunc(before, func(b string) bool { return rewrite.SameLocation(b, uri) }) {
+		if !slices.ContainsFunc(rec.Before, func(b string) bool { return rewrite.SameLocation(b, uri) }) {
 			appeared = append(appeared, uri)
 		}
 	}
-	if len(appeared) == 0 {
-		return nil
-	}
-	record := "the record could not be written, so a rerun will NOT refuse: resolve this before running bergrb again"
-	if journal != nil {
-		if uri, err := journal.recordRace(ctx, id, oldLocation, newLocation, appeared); err != nil {
-			record += ": " + err.Error()
-		} else {
-			record = "recorded in " + uri + "; every run refuses until it is deleted"
-		}
-	}
-	return fmt.Errorf("%w: %s appeared next to %s while the catalog was swapped to %s. "+
-		"If it is a commit, the swap overwrote it: point the table at it (register with overwrite, or drop without purge and register) and run bergrb again with writers paused (%s)",
-		errConcurrentCommit, strings.Join(appeared, ", "), oldLocation, newLocation, record)
+	return appeared, nil
 }
 
 // metadataDir is the directory of a metadata file, with a trailing slash.
@@ -118,52 +150,52 @@ func listMetadataFiles(ctx context.Context, src lister, dir string) ([]string, e
 	return out, nil
 }
 
-// raceDir is where, under the target prefix, bergrb records each table whose
-// swap a concurrent commit may have overwritten. Unlike a drop record, a race
-// record is never cleared by bergrb: the table is in the catalog, at the
-// target, and nothing bergrb can read tells a replaced commit from a failed
-// one. The operator decides and deletes the record.
+// raceDir is where, under the target prefix, bergrb records each swap until it
+// has checked that no commit landed during it (swapGuarded). A record that
+// names files that appeared is never cleared by bergrb: the table is in the
+// catalog, at the target, and nothing bergrb can read tells a replaced commit
+// from a failed one. The operator decides and deletes the record.
 const raceDir = "_bergrb/concurrent-commits/"
 
-// raceRecord is one such table, with what the operator needs to decide.
+// raceRecord is one swap: the metadata files next to the old location before
+// it, and those that appeared since, once known.
 type raceRecord struct {
 	Namespace           []string  `json:"namespace"`
 	Name                string    `json:"name"`
 	OldMetadataLocation string    `json:"old-metadata-location"`
 	NewMetadataLocation string    `json:"new-metadata-location"`
-	Appeared            []string  `json:"appeared"`
+	Before              []string  `json:"before"`
+	Appeared            []string  `json:"appeared,omitempty"`
 	RecordedAt          time.Time `json:"recorded-at"`
 }
 
-// errUnresolvedRaces is returned while a race record exists.
+// errUnresolvedRaces is returned while a swap may have overwritten a commit.
 var errUnresolvedRaces = errors.New("tables whose swap may have overwritten a concurrent commit are unresolved")
 
-func (j *dropJournal) raceURI(id catalog.Identifier) string {
-	return strings.TrimSuffix(j.dir, dropJournalDir) + raceDir +
-		url.PathEscape(strings.Join(append(append([]string(nil), id.Namespace...), id.Name), "\x1f")) + ".json"
+func (j *dropJournal) raceDir() string {
+	return strings.TrimSuffix(j.dir, dropJournalDir) + raceDir
 }
 
-// recordRace writes the race record for id. Without it a rerun finds the
-// table at the target, validates bergrb's own metadata and exits 0, and the
-// commit, whose metadata is only in the source bucket, goes when the source
-// does.
-func (j *dropJournal) recordRace(ctx context.Context, id catalog.Identifier, oldLocation, newLocation string, appeared []string) (string, error) {
-	body, err := json.MarshalIndent(raceRecord{
-		Namespace: id.Namespace, Name: id.Name,
-		OldMetadataLocation: oldLocation, NewMetadataLocation: newLocation,
-		Appeared: appeared, RecordedAt: j.now().UTC(),
-	}, "", "  ")
+func (j *dropJournal) raceURI(rec raceRecord) string {
+	return j.raceDir() + url.PathEscape(strings.Join(append(append([]string(nil), rec.Namespace...), rec.Name), "\x1f")) + ".json"
+}
+
+func (j *dropJournal) putRace(ctx context.Context, rec raceRecord) (string, error) {
+	body, err := json.MarshalIndent(rec, "", "  ")
 	if err != nil {
 		return "", err
 	}
-	uri := j.raceURI(id)
+	uri := j.raceURI(rec)
 	return uri, j.store.PutObject(ctx, uri, body)
 }
 
-// checkRaces fails while any race record exists, naming each table, the files
-// that appeared and the record to delete once the operator has decided.
-func (j *dropJournal) checkRaces(ctx context.Context) error {
-	dir := strings.TrimSuffix(j.dir, dropJournalDir) + raceDir
+// checkRaces finishes the check of every recorded swap: a record with nothing
+// appeared is compared with a fresh listing of src and removed when that shows
+// nothing new. It fails while any record names files that appeared, or cannot
+// be read or checked, naming each table, the files and the record to delete
+// once the operator has decided.
+func (j *dropJournal) checkRaces(ctx context.Context, src lister) error {
+	dir := j.raceDir()
 	uris, err := j.store.ListObjects(ctx, dir)
 	switch {
 	case errors.Is(err, storage.ErrNoSuchBucket) && j.dryRun:
@@ -171,10 +203,12 @@ func (j *dropJournal) checkRaces(ctx context.Context) error {
 	case err != nil:
 		return fmt.Errorf("list the records of swaps that may have overwritten a commit (%s): %w", dir, err)
 	}
-	if len(uris) == 0 {
-		return nil
-	}
+	open := 0
 	for _, uri := range uris {
+		// Only records: a folder marker some tools create is not one.
+		if !strings.HasSuffix(uri, ".json") {
+			continue
+		}
 		var rec raceRecord
 		raw, err := j.store.GetObject(ctx, uri)
 		if err == nil {
@@ -182,17 +216,42 @@ func (j *dropJournal) checkRaces(ctx context.Context) error {
 		}
 		if err != nil {
 			slog.Error("cannot read the record of a swap that may have overwritten a commit", "record", uri, "err", err)
+			open++
 			continue
 		}
 		table := qualifiedName(catalog.Identifier{Namespace: rec.Namespace, Name: rec.Name})
+		if len(rec.Appeared) == 0 {
+			// An unfinished check: finish it.
+			appeared, err := appearedSince(ctx, src, rec)
+			if err != nil {
+				slog.Error("cannot finish checking an earlier swap for a concurrent commit", "table", table, "record", uri, "err", err)
+				open++
+				continue
+			}
+			if len(appeared) == 0 {
+				slog.Info("an earlier swap's check is finished: nothing appeared; removing its record", "table", table, "record", uri)
+				if err := j.store.DeleteObject(ctx, uri); err != nil {
+					slog.Warn("cannot remove the record of a checked swap", "record", uri, "err", err)
+				}
+				continue
+			}
+			rec.Appeared = appeared
+			if _, err := j.putRace(ctx, rec); err != nil {
+				slog.Warn("cannot write what appeared into the swap's record", "record", uri, "err", err)
+			}
+		}
+		open++
 		slog.Error("a commit may have been overwritten by bergrb's swap",
 			"table", table, "appeared", rec.Appeared, "old_metadata_location", rec.OldMetadataLocation,
 			"new_metadata_location", rec.NewMetadataLocation, "recorded_at", rec.RecordedAt, "record", uri)
 		_, _ = fmt.Fprintf(j.out,
 			"bergrb: %s: %s appeared next to %s while the catalog was swapped to %s.\n"+
 				"  If it is a commit, point the table at it (register with overwrite, or drop without purge and register) and run bergrb again with writers paused.\n"+
-				"  Once decided, delete %s; until then every run exits non-zero.\n",
+				"  Once decided, delete %s; until then every run with this --target-prefix exits non-zero.\n",
 			table, strings.Join(rec.Appeared, ", "), rec.OldMetadataLocation, rec.NewMetadataLocation, uri)
 	}
-	return fmt.Errorf("%w: %d record(s) under %s", errUnresolvedRaces, len(uris), dir)
+	if open > 0 {
+		return fmt.Errorf("%w: %d record(s) under %s", errUnresolvedRaces, open, dir)
+	}
+	return nil
 }

@@ -118,9 +118,10 @@ changing rewrite logic.
    on what bergrb read: the pre-swap reload leaves one request of window,
    so `cmd/bergrb/swapguard.go` lists the source metadata directory before
    and after the swap and fails the table on a metadata file that appeared
-   in between, recording it under `_bergrb/concurrent-commits/`; every run
-   refuses while such a record exists, because a rerun would otherwise find
-   the table at the target and exit 0. A swap without that first listing
+   in between. The check is recorded under `_bergrb/concurrent-commits/`
+   before the swap (no record, no swap) and cleared only by a check that
+   found nothing; a record naming files makes every run refuse, because a
+   rerun would otherwise find the table at the target and exit 0. A swap without that first listing
    does not happen.
 
 ### Iceberg version scope (v1)

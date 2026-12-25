@@ -63,6 +63,22 @@ func guardStore() *memStore {
 	return store
 }
 
+// guardJournal keeps its records in a store of its own, so the source
+// store's listings are only the guard's.
+func guardJournal(t *testing.T) *dropJournal {
+	t.Helper()
+	return newDropJournal(newMemStore(), "s3://new/", "http://catalog.invalid", &strings.Builder{})
+}
+
+func raceRecords(t *testing.T, j *dropJournal) []string {
+	t.Helper()
+	uris, err := j.store.ListObjects(context.Background(), j.raceDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return uris
+}
+
 func TestSwapGuarded(t *testing.T) {
 	ctx := context.Background()
 	id := catalog.Identifier{Namespace: []string{"db"}, Name: "orders"}
@@ -70,11 +86,79 @@ func TestSwapGuarded(t *testing.T) {
 	t.Run("quiet table swaps", func(t *testing.T) {
 		store := guardStore()
 		cat := &racingCatalog{location: guardOld}
-		if err := swapGuarded(ctx, cat, store, nil, id, guardOld, guardNew); err != nil {
+		if err := swapGuarded(ctx, cat, store, guardJournal(t), id, guardOld, guardNew); err != nil {
 			t.Fatalf("swapGuarded: %v", err)
 		}
 		if cat.location != guardNew {
 			t.Errorf("catalog at %q, want %q", cat.location, guardNew)
+		}
+	})
+
+	t.Run("a checked swap leaves no record", func(t *testing.T) {
+		j := guardJournal(t)
+		if err := swapGuarded(ctx, &racingCatalog{location: guardOld}, guardStore(), j, id, guardOld, guardNew); err != nil {
+			t.Fatal(err)
+		}
+		if got := raceRecords(t, j); len(got) != 0 {
+			t.Errorf("records left: %v", got)
+		}
+	})
+
+	t.Run("a swap whose check cannot finish keeps its record", func(t *testing.T) {
+		store := guardStore()
+		store.failListOn = 2 // the listing after the swap
+		j := guardJournal(t)
+		cat := &racingCatalog{location: guardOld}
+		err := swapGuarded(ctx, cat, store, j, id, guardOld, guardNew)
+		if err == nil || !strings.Contains(err.Error(), "next run checks again") {
+			t.Fatalf("want an unfinished check, got %v", err)
+		}
+		if cat.location != guardNew {
+			t.Fatalf("the swap itself should have happened, catalog at %q", cat.location)
+		}
+		if got := raceRecords(t, j); len(got) != 1 {
+			t.Fatalf("want the record kept, got %v", got)
+		}
+		// The next run finishes the check: nothing appeared, the record goes.
+		if err := j.checkRaces(ctx, store); err != nil {
+			t.Fatalf("checkRaces: %v", err)
+		}
+		if got := raceRecords(t, j); len(got) != 0 {
+			t.Errorf("record not removed: %v", got)
+		}
+	})
+
+	t.Run("an unfinished check finds what appeared on the next run", func(t *testing.T) {
+		store := guardStore()
+		store.failListOn = 2
+		j := guardJournal(t)
+		const commit = "s3://old/wh/db/orders/metadata/00002-c.metadata.json"
+		cat := &racingCatalog{location: guardOld, during: func() { store.objects[commit] = []byte(`{}`) }}
+		_ = swapGuarded(ctx, cat, store, j, id, guardOld, guardNew)
+		err := j.checkRaces(ctx, store)
+		if !errors.Is(err, errUnresolvedRaces) || !strings.Contains(j.out.(*strings.Builder).String(), commit) {
+			t.Fatalf("want the commit reported, got %v", err)
+		}
+		if got := raceRecords(t, j); len(got) != 1 {
+			t.Errorf("want the record kept, got %v", got)
+		}
+	})
+
+	t.Run("no record, no swap", func(t *testing.T) {
+		j := guardJournal(t)
+		j.store.(*memStore).putErr = errors.New("AccessDenied")
+		cat := &racingCatalog{location: guardOld}
+		err := swapGuarded(ctx, cat, guardStore(), j, id, guardOld, guardNew)
+		if err == nil || !strings.Contains(err.Error(), "not swapped") || cat.location != guardOld {
+			t.Fatalf("want a refusal with the catalog unchanged, got %v at %q", err, cat.location)
+		}
+	})
+
+	t.Run("a folder marker is not a record", func(t *testing.T) {
+		j := guardJournal(t)
+		_ = j.store.PutObject(ctx, j.raceDir(), nil)
+		if err := j.checkRaces(ctx, guardStore()); err != nil {
+			t.Fatalf("checkRaces: %v", err)
 		}
 	})
 
@@ -84,7 +168,7 @@ func TestSwapGuarded(t *testing.T) {
 		cat := &racingCatalog{location: guardOld, during: func() {
 			store.objects[commit] = []byte(`{}`)
 		}}
-		err := swapGuarded(ctx, cat, store, nil, id, guardOld, guardNew)
+		err := swapGuarded(ctx, cat, store, guardJournal(t), id, guardOld, guardNew)
 		if !errors.Is(err, errConcurrentCommit) || !strings.Contains(err.Error(), commit) {
 			t.Fatalf("want errConcurrentCommit naming %s, got %v", commit, err)
 		}
@@ -95,7 +179,7 @@ func TestSwapGuarded(t *testing.T) {
 		cat := &racingCatalog{location: guardOld, during: func() {
 			store.objects["s3://old/wh/db/orders/metadata/m-new.avro"] = []byte(`x`)
 		}}
-		if err := swapGuarded(ctx, cat, store, nil, id, guardOld, guardNew); err != nil {
+		if err := swapGuarded(ctx, cat, store, guardJournal(t), id, guardOld, guardNew); err != nil {
 			t.Fatalf("swapGuarded: %v", err)
 		}
 	})
@@ -104,7 +188,7 @@ func TestSwapGuarded(t *testing.T) {
 		store := guardStore()
 		store.listErr = errors.New("AccessDenied")
 		cat := &racingCatalog{location: guardOld}
-		err := swapGuarded(ctx, cat, store, nil, id, guardOld, guardNew)
+		err := swapGuarded(ctx, cat, store, guardJournal(t), id, guardOld, guardNew)
 		if err == nil || !strings.Contains(err.Error(), "not swapped") {
 			t.Fatalf("want a refusal, got %v", err)
 		}
@@ -116,8 +200,8 @@ func TestSwapGuarded(t *testing.T) {
 	t.Run("a refused swap is passed on", func(t *testing.T) {
 		store := guardStore()
 		cat := &racingCatalog{location: guardOld, swapErr: errors.New("drift")}
-		if err := swapGuarded(ctx, cat, store, nil, id, guardOld, guardNew); err == nil || err.Error() != "drift" {
-			t.Fatalf("want the catalog's error, got %v", err)
+		if err := swapGuarded(ctx, cat, store, guardJournal(t), id, guardOld, guardNew); err == nil || err.Error() != "drift" {
+			t.Fatalf("want the catalog's error alone, got %v", err)
 		}
 	})
 }
