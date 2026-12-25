@@ -58,6 +58,35 @@ func TestParseS3URI(t *testing.T) {
 			in:      "https://bucket/key",
 			wantErr: true,
 		},
+		{
+			name:    "no scheme",
+			in:      "bucket/key",
+			wantErr: true,
+		},
+		{
+			// Hadoop's S3A spelling, which Spark writes into metadata.
+			name:   "s3a names the same object",
+			in:     "s3a://bucket/wh/t/data/f.parquet",
+			bucket: "bucket",
+			key:    "wh/t/data/f.parquet",
+		},
+		{
+			name:   "s3n names the same object",
+			in:     "s3n://bucket/wh/t/data/f.parquet",
+			bucket: "bucket",
+			key:    "wh/t/data/f.parquet",
+		},
+		{
+			name:   "scheme is case-insensitive",
+			in:     "S3A://bucket/k",
+			bucket: "bucket",
+			key:    "k",
+		},
+		{
+			name:    "gs is not S3",
+			in:      "gs://bucket/key",
+			wantErr: true,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

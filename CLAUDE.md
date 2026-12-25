@@ -68,7 +68,10 @@ changing rewrite logic.
 
 1. **Strict prefix substitution, never byte replacement.** Mutate
    strings only when they begin with `Source` (use
-   `PrefixMapping.Apply` / `Matches`). A `strings.ReplaceAll` over
+   `PrefixMapping.Apply` / `Matches` / `UnderTarget`, never
+   `strings.HasPrefix` on a URI: "begins with" folds `s3`/`s3a`/`s3n` and
+   the scheme's case, and an s3a:// path compared byte-wise stayed on the
+   source past validation). A `strings.ReplaceAll` over
    Avro bytes will silently corrupt `lower_bounds`/`upper_bounds` if
    any user column happens to hold the bucket name.
 2. **Mutate only the documented path-bearing fields**, enumerated by
@@ -111,7 +114,15 @@ changing rewrite logic.
    keeps it under `<target-prefix>_bergrb/dropped-tables/`), and every run
    refuses to go on while a recorded table is missing from the catalog. A
    new path that drops a table must record it first. Do not describe
-   the swap as atomic without naming the path.
+   the swap as atomic without naming the path. Neither path is conditional
+   on what bergrb read: the pre-swap reload leaves one request of window,
+   so `cmd/bergrb/swapguard.go` lists the source metadata directory before
+   and after the swap and fails the table on a metadata file that appeared
+   in between. The check is recorded under `_bergrb/concurrent-commits/`
+   before the swap (no record, no swap) and cleared only by a check that
+   found nothing; a record naming files makes every run refuse, because a
+   rerun would otherwise find the table at the target and exit 0. A swap without that first listing
+   does not happen.
 
 ### Iceberg version scope (v1)
 

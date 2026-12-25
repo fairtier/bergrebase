@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"reflect"
 	"strconv"
-	"strings"
 
 	iceberg "github.com/apache/iceberg-go"
 )
@@ -657,7 +656,7 @@ func rewriteFilePathBounds(df iceberg.DataFile, mapping PrefixMapping) (bool, er
 			if id := key.Int(); id == reservedFieldIDFilePath || id == reservedFieldIDFile {
 				old := string(val.Bytes())
 				next := mapping.Apply(old)
-				if !strings.HasPrefix(next, mapping.Target) {
+				if !mapping.UnderTarget(next) {
 					changed = true
 					continue
 				}

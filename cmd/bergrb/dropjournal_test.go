@@ -26,6 +26,10 @@ type memStore struct {
 	mu      sync.Mutex
 	objects map[string][]byte
 	listErr error
+	putErr  error
+	// failListOn fails only the n-th ListObjects call (1-based) when set.
+	listCalls  int
+	failListOn int
 }
 
 func newMemStore() *memStore { return &memStore{objects: map[string][]byte{}} }
@@ -43,6 +47,9 @@ func (m *memStore) GetObject(_ context.Context, uri string) ([]byte, error) {
 func (m *memStore) PutObject(_ context.Context, uri string, body []byte) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.putErr != nil {
+		return m.putErr
+	}
 	m.objects[uri] = append([]byte(nil), body...)
 	return nil
 }
@@ -60,8 +67,9 @@ func (m *memStore) HeadObject(_ context.Context, uri string) (int64, error) {
 func (m *memStore) ListObjects(_ context.Context, prefix string) ([]string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.listErr != nil {
-		return nil, m.listErr
+	m.listCalls++
+	if m.listErr != nil || (m.failListOn != 0 && m.listCalls == m.failListOn) {
+		return nil, errors.Join(m.listErr, errors.New("list failed"))
 	}
 	var out []string
 	for uri := range m.objects {

@@ -241,11 +241,17 @@ func (c *Client) DeleteObject(ctx context.Context, uri string) error {
 // "ts_hour=2024-01-01-00%3A00/..."), and url.Parse would decode them —
 // yielding a key that names a different S3 object — or reject a bare
 // '%' outright. S3 keys are raw bytes; the URI stores them verbatim.
+//
+// s3a:// and s3n:// (Hadoop's spellings, which Spark writes into Iceberg
+// metadata) name the same object as s3://, and the scheme is
+// case-insensitive, as rewrite.PrefixMapping treats it.
 func ParseS3URI(uri string) (bucket, key string, err error) {
-	rest, ok := strings.CutPrefix(uri, "s3://")
+	scheme, rest, ok := strings.Cut(uri, "://")
 	if !ok {
-		scheme, _, _ := strings.Cut(uri, "://")
-		return "", "", fmt.Errorf("storage: unsupported scheme %q in %q (want s3://)", scheme, uri)
+		scheme = ""
+	}
+	if !isS3Scheme(scheme) {
+		return "", "", fmt.Errorf("storage: unsupported scheme %q in %q (want s3://, s3a:// or s3n://)", scheme, uri)
 	}
 	bucket, key, _ = strings.Cut(rest, "/")
 	if bucket == "" {
@@ -255,6 +261,14 @@ func ParseS3URI(uri string) (bucket, key string, err error) {
 		return "", "", fmt.Errorf("storage: missing key in %q", uri)
 	}
 	return bucket, key, nil
+}
+
+func isS3Scheme(scheme string) bool {
+	switch strings.ToLower(scheme) {
+	case "s3", "s3a", "s3n":
+		return true
+	}
+	return false
 }
 
 // Compile-time check that *Client satisfies the package-private subset of

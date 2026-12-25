@@ -25,7 +25,10 @@ All five recipes assume:
 - **Both buckets are reachable** from the host running `bergrb`, with
   S3 credentials exported as `SOURCE_AWS_ACCESS_KEY_ID` /
   `SOURCE_AWS_SECRET_ACCESS_KEY` and `TARGET_AWS_*`. `bergrebase` talks
-  to S3 directly — it does not use catalog-vended credentials.
+  to S3 directly — it does not use catalog-vended credentials. The source
+  credentials must be allowed to list the source bucket: `bergrb` lists
+  each table's metadata directory around the swap to notice a commit the
+  swap may have replaced, and refuses to swap without it.
 - **Tables are V1, V2 (any delete shape), or V3 without deletion
   vectors.** V3 DV tables are refused with `ErrUnsupportedFeature`
   until the Puffin rewrite lands ([`puffin.md`](./puffin.md)). DuckDB
@@ -591,6 +594,7 @@ continue at step 5.
 | `bergrb` ran before step 6 | Every table fails with a 400 and stays where it was. Do step 6 and run it again. |
 | Validation says a file is missing | The copy is incomplete. `rclone copy --ignore-existing`, then run `bergrb` again. Never repeat a plain `rclone copy` once `bergrb` has run: it puts the old metadata back. |
 | Validation says something still points at the source prefix | A late write, or a plain re-copy. Go back, then start again at step 5. |
+| "a writer wrote table metadata during the swap" | A writer committed while `bergrb` swapped the table, and the swap may have replaced the commit. The table is at the target; the named file is in the source bucket. If it is a commit, register the table at it (with overwrite, or drop without purge and register), then delete the record `bergrb` names under `<target-prefix>_bergrb/concurrent-commits/` and run again with writers paused. If it is not (the remains of a failed commit), just delete the record. Until the record is gone every run with the same `--target-prefix` exits non-zero. A run killed or interrupted after a swap leaves a record too; the next run finishes that check by itself. |
 
 #### Late writes
 
