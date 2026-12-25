@@ -50,8 +50,8 @@ jobs:
 
   # The shipped Jobs (k8s/) name an image tag, which can only move after the
   # release that publishes it. Without this, 1.4.1 and 1.4.2 were both released
-  # with the Jobs still naming the previous version. Once a v* tag is pushed, every run
-  # here is red until a PR moves the pins to it.
+  # with the Jobs still naming the previous version. Once a v* tag is pushed, every later run
+  # here (PRs, pushes to master) is red until a PR moves the pins to it.
   k8s-pins:
     name: k8s pins
     runs-on: ubuntu-latest
@@ -62,12 +62,12 @@ jobs:
         run: |
           latest=$(git ls-remote --tags --refs origin 'v*' | sed -nE 's#.*refs/tags/v([0-9]+\.[0-9]+\.[0-9]+)$#\1#p' | sort -V | tail -1)
           [ -n "$latest" ] || { echo "::error::no v<major>.<minor>.<patch> tag found"; exit 1; }
-          pins=$(grep -rhoE 'ghcr\.io/fairtier/bergrebase:[^[:space:]"]+|newTag: *[^[:space:]]+' k8s | sed -E 's/.*[: ]//')
-          echo "latest release $latest; k8s pins: $(echo $pins)"
+          pins=$(grep -rhoE --include='*.yaml' 'ghcr\.io/fairtier/bergrebase:[^[:space:]"]+|newTag: *[^[:space:]]+' k8s | tr -d "\"'" | sed -E 's/.*[: ]//')
+          echo "latest release $latest; k8s pins: $(echo "$pins" | tr '\n' ' ')"
           [ -n "$pins" ] || { echo "::error::no image pin found under k8s/"; exit 1; }
           bad=$(echo "$pins" | grep -vxF "$latest" || true)
           if [ -n "$bad" ]; then
-            echo "::error::k8s/ pins $(echo $bad) but the latest release is $latest; move job.yaml, job.example.yaml and kustomization.yaml (both newTag lines)"
+            echo "::error::k8s/ pins $(echo "$bad" | tr '\n' ' ')but the latest release is $latest; move job.yaml, job.example.yaml and kustomization.yaml (both newTag lines)"
             exit 1
           fi
 

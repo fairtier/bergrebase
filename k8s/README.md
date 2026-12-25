@@ -21,10 +21,11 @@ completed successfully.
   [`base/kustomization.yaml`](./base/kustomization.yaml) shows a worked
   overlay.
 
-Both name the latest release's image (`ghcr.io/fairtier/bergrebase:<version>`,
-and `newTag` in the kustomization). A pin can only move after its release
-is published, so after pushing a `v*` tag, open the PR that moves all three
-files; CI's `k8s pins` job is red until it lands.
+Both pin the image to the latest release: the `image:` line in
+`job.example.yaml` and `base/job.yaml`, and the two `newTag` lines in
+`base/kustomization.yaml`. A pin can only move after its release is
+published, so after pushing a `v*` tag, open the PR that moves all four;
+CI's `k8s pins` job is red on every PR and master push until it lands.
 
 Resource names (`bergrebase-creds`, `bergrebase-rewrite`,
 `bergrebase-config`) are placeholders — rename to fit your conventions.
