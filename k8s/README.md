@@ -74,8 +74,8 @@ S3 keys, and each needs more than reading:
   rights on the source bucket (`s3:ListBucket` on AWS) the listing fails and
   `bergrb` does not swap: the table fails with its catalog entry unchanged
   (its rewritten metadata stays in the target bucket) and the run stops, or
-  with `--keep-going` every table fails. Keys that worked with 1.3.0 may lack this; 1.4.0 is the first
-  release that lists the source.
+  with `--keep-going` every table fails. Keys that worked with 1.3.0 may
+  lack this; 1.4.0 is the first release that lists the source.
 - **Target: read, write, list and delete.** `bergrb` keeps its records under
   `<target-prefix>_bergrb/` (`dropped-tables/`, above, and
   `concurrent-commits/`, for the swap check), lists them at the start of every
