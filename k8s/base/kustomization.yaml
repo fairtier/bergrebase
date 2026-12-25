@@ -45,7 +45,7 @@
 #       envs: [creds.env]   # gitignored
 #   images:
 #     - name: ghcr.io/fairtier/bergrebase
-#       newTag: 1.4.1
+#       newTag: 1.4.2
 
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
@@ -55,4 +55,4 @@ resources:
 
 images:
   - name: ghcr.io/fairtier/bergrebase
-    newTag: 1.4.1
+    newTag: 1.4.2
