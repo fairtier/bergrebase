@@ -4,13 +4,12 @@
 # Written literally in the builder FROM below, not held in an ARG: Dependabot's
 # docker ecosystem cannot bump a version interpolated from a build argument,
 # and with the literal tag it proposes the newest Go release.
-# Go 1.27.5, the current stable patch release. Keep it equal to
-# `toolchain go1.27.5` in go.mod: Dependabot's gomod ecosystem does not bump
-# `go`/`toolchain` on its own, so finish a Dependabot bump of this FROM by
-# raising the toolchain line in the same PR (CI resolves its toolchain from
-# go.mod; its Lint job fails until the two match). The `go 1.27.0` directive
-# stays the minimum language version. When the bump crosses a minor, the
-# "Go 1.27" in README.md and CLAUDE.md moves too.
+# Keep it equal to `toolchain` in go.mod: Dependabot's gomod ecosystem does
+# not bump `go`/`toolchain` on its own, so finish a Dependabot bump of this
+# FROM by raising the toolchain line in the same PR (CI resolves its toolchain
+# from go.mod; its Lint job fails until the two match). The `go 1.27.0`
+# directive stays the minimum language version. When a bump crosses a minor,
+# the "Go 1.27" in README.md and CLAUDE.md moves too.
 
 ############################
 # STEP 1 build the binary
