@@ -48,6 +48,29 @@ jobs:
           version: v2.15.0
           args: --timeout=5m
 
+  # The shipped Jobs (k8s/) name an image tag, which can only move after the
+  # release that publishes it. Without this, 1.4.1 and 1.4.2 were both released
+  # with the Jobs still naming the previous version. Once a v* tag is pushed, every run
+  # here is red until a PR moves the pins to it.
+  k8s-pins:
+    name: k8s pins
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: k8s image pins equal the latest release
+        run: |
+          latest=$(git ls-remote --tags --refs origin 'v*' | sed -nE 's#.*refs/tags/v([0-9]+\.[0-9]+\.[0-9]+)$#\1#p' | sort -V | tail -1)
+          [ -n "$latest" ] || { echo "::error::no v<major>.<minor>.<patch> tag found"; exit 1; }
+          pins=$(grep -rhoE 'ghcr\.io/fairtier/bergrebase:[^[:space:]"]+|newTag: *[^[:space:]]+' k8s | sed -E 's/.*[: ]//')
+          echo "latest release $latest; k8s pins: $(echo $pins)"
+          [ -n "$pins" ] || { echo "::error::no image pin found under k8s/"; exit 1; }
+          bad=$(echo "$pins" | grep -vxF "$latest" || true)
+          if [ -n "$bad" ]; then
+            echo "::error::k8s/ pins $(echo $bad) but the latest release is $latest; move job.yaml, job.example.yaml and kustomization.yaml (both newTag lines)"
+            exit 1
+          fi
+
   test:
     name: Test
     runs-on: ubuntu-latest
