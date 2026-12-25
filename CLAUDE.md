@@ -34,7 +34,7 @@ go test ./internal/rewrite -run TestPrefixMapping_Apply  # single test
 docker build -t bergrebase:dev .       # static distroless image, ENTRYPOINT=/bin/bergrb
 ```
 
-Go 1.26. The Dockerfile builds with `CGO_ENABLED=0`, `GOAMD64=v3`, distroless
+Go 1.27. The Dockerfile builds with `CGO_ENABLED=0`, `GOAMD64=v3`, distroless
 nonroot final stage.
 
 ## Architecture

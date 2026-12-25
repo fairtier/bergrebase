@@ -1,8 +1,8 @@
 module github.com/fairtier/bergrebase
 
-go 1.26.3
+go 1.27.0
 
-toolchain go1.26.12
+toolchain go1.27.5
 
 require (
 	github.com/apache/arrow-go/v18 v18.9.0
