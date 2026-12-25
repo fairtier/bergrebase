@@ -82,6 +82,15 @@ func swapGuarded(ctx context.Context, cat catalog.Catalog, src lister, journal *
 	// is cancelled by SIGINT/SIGTERM.
 	checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
 	defer cancel()
+	if swapErr != nil && swapLeftCommitInPlace(checkCtx, cat, id, oldLocation, newLocation) {
+		// Refused before any write (drift, a 409 on register): the catalog
+		// holds a later commit, so nothing was overwritten.
+		if err := journal.store.DeleteObject(checkCtx, uri); err != nil {
+			slog.Warn("the swap was refused and left the catalog alone, but its record could not be removed; the next run checks it",
+				"table", qualifiedName(id), "record", uri, "err", err)
+		}
+		return swapErr
+	}
 	appeared, err := appearedSince(checkCtx, src, rec)
 	if err != nil {
 		return errors.Join(swapErr, fmt.Errorf("could not list %s again after swapping %s, so a concurrent commit may have been overwritten; %s stays and the next run checks again: %w",
@@ -103,6 +112,14 @@ func swapGuarded(ctx context.Context, cat catalog.Catalog, src lister, journal *
 		"If it is a commit, the swap overwrote it: point the table at it (register with overwrite, or drop without purge and register) and run bergrb again with writers paused. "+
 		"Recorded in %s; every run with this --target-prefix refuses until it is deleted",
 		errConcurrentCommit, strings.Join(appeared, ", "), oldLocation, newLocation, uri))
+}
+
+// swapLeftCommitInPlace reports whether, after a failed swap, the catalog
+// points at neither location: a writer's commit is current, so the failed
+// swap overwrote nothing. Any doubt (a reload that fails) answers false.
+func swapLeftCommitInPlace(ctx context.Context, cat catalog.Catalog, id catalog.Identifier, oldLocation, newLocation string) bool {
+	tbl, err := cat.LoadTable(ctx, id)
+	return err == nil && !rewrite.SameLocation(tbl.MetadataLocation, oldLocation) && !rewrite.SameLocation(tbl.MetadataLocation, newLocation)
 }
 
 // appearedSince lists rec's metadata directory and returns the metadata files
@@ -220,6 +237,17 @@ func (j *dropJournal) checkRaces(ctx context.Context, src lister) error {
 			continue
 		}
 		table := qualifiedName(catalog.Identifier{Namespace: rec.Namespace, Name: rec.Name})
+		if len(rec.Appeared) == 0 && j.now().Sub(rec.RecordedAt) < recentRecord {
+			// Another run may be swapping this table right now (the swap and
+			// its check end within five minutes), so the record is its own and
+			// is not touched. It still counts: it may as well be the record
+			// of a run killed a minute ago, and this run must not exit 0
+			// over it.
+			slog.Error("a swap recorded moments ago is unchecked: another run may be swapping it, or a run was killed after it; run again in ten minutes to finish the check",
+				"table", table, "recorded_at", rec.RecordedAt, "record", uri)
+			open++
+			continue
+		}
 		if len(rec.Appeared) == 0 {
 			// An unfinished check: finish it.
 			appeared, err := appearedSince(ctx, src, rec)
@@ -230,13 +258,18 @@ func (j *dropJournal) checkRaces(ctx context.Context, src lister) error {
 			}
 			if len(appeared) == 0 {
 				slog.Info("an earlier swap's check is finished: nothing appeared; removing its record", "table", table, "record", uri)
+				if j.dryRun {
+					continue
+				}
 				if err := j.store.DeleteObject(ctx, uri); err != nil {
 					slog.Warn("cannot remove the record of a checked swap", "record", uri, "err", err)
 				}
 				continue
 			}
 			rec.Appeared = appeared
-			if _, err := j.putRace(ctx, rec); err != nil {
+			if j.dryRun {
+				// Reported below; the live run writes it.
+			} else if _, err := j.putRace(ctx, rec); err != nil {
 				slog.Warn("cannot write what appeared into the swap's record", "record", uri, "err", err)
 			}
 		}

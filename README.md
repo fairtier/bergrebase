@@ -267,8 +267,9 @@ What `bergrb` does about a writer that was not paused:
   failed commit left behind, which `bergrb` cannot tell apart. The check is
   recorded under `<target-prefix>_bergrb/concurrent-commits/` before the swap
   (no record, no swap) and the record goes only once the check finds nothing:
-  a run that is killed or cannot list after the swap leaves it, and the next
-  run finishes the check. A record naming a file makes every later run with
+  a run that is killed or cannot list after the swap leaves it, and a run
+  started ten minutes or more later finishes the check (one started sooner
+  refuses, since another run may still be swapping). A record naming a file makes every later run with
   the same `--target-prefix`, dry runs included, exit non-zero until you delete
   it. Leave `_bergrb/` out of any bulk copy of the target onward. If the file is a
   commit, register the table at it first (with overwrite, or drop without

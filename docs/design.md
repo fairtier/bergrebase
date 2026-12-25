@@ -158,7 +158,11 @@ replaced or the remains of a failed one, and only the operator can say
 which. The check is recorded under `<target-prefix>_bergrb/concurrent-commits/`
 before the swap, with the first listing, and removed only when the second
 listing shows nothing new; a run that dies or cannot list in between leaves
-it, and the next run finishes the check from the stored listing. A record
+it, and the next run finishes the check from the stored listing once the
+record is ten minutes old (younger, it may belong to a run still swapping:
+left alone, and counted as unresolved). A swap the catalog refused with the
+pointer at neither location (drift, a 409) overwrote nothing and removes its
+record. Dry runs report records and change none. A record
 naming files makes every run with that target prefix refuse until the
 operator deletes it: a rerun would
 otherwise find the table at the target, validate bergrb's own metadata and

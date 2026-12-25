@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/fairtier/bergrebase/internal/catalog"
 	"github.com/fairtier/bergrebase/internal/rewrite"
@@ -18,6 +19,8 @@ type racingCatalog struct {
 	location string
 	during   func()
 	swapErr  error
+	// afterFail, if set, is where the table points once a swap has failed.
+	afterFail string
 }
 
 func (c *racingCatalog) ListNamespaces(context.Context, catalog.Namespace) ([]catalog.Namespace, error) {
@@ -41,6 +44,9 @@ func (c *racingCatalog) SwapMetadataLocation(_ context.Context, _ catalog.Identi
 		c.during()
 	}
 	if c.swapErr != nil {
+		if c.afterFail != "" {
+			c.location = c.afterFail
+		}
 		return c.swapErr
 	}
 	if c.location != oldLocation {
@@ -119,7 +125,9 @@ func TestSwapGuarded(t *testing.T) {
 		if got := raceRecords(t, j); len(got) != 1 {
 			t.Fatalf("want the record kept, got %v", got)
 		}
-		// The next run finishes the check: nothing appeared, the record goes.
+		// The next run, once the record is no longer recent, finishes the
+		// check: nothing appeared, the record goes.
+		j.now = func() time.Time { return time.Now().Add(recentRecord + time.Minute) }
 		if err := j.checkRaces(ctx, store); err != nil {
 			t.Fatalf("checkRaces: %v", err)
 		}
@@ -135,6 +143,7 @@ func TestSwapGuarded(t *testing.T) {
 		const commit = "s3://old/wh/db/orders/metadata/00002-c.metadata.json"
 		cat := &racingCatalog{location: guardOld, during: func() { store.objects[commit] = []byte(`{}`) }}
 		_ = swapGuarded(ctx, cat, store, j, id, guardOld, guardNew)
+		j.now = func() time.Time { return time.Now().Add(recentRecord + time.Minute) }
 		err := j.checkRaces(ctx, store)
 		if !errors.Is(err, errUnresolvedRaces) || !strings.Contains(j.out.(*strings.Builder).String(), commit) {
 			t.Fatalf("want the commit reported, got %v", err)
@@ -151,6 +160,55 @@ func TestSwapGuarded(t *testing.T) {
 		err := swapGuarded(ctx, cat, guardStore(), j, id, guardOld, guardNew)
 		if err == nil || !strings.Contains(err.Error(), "not swapped") || cat.location != guardOld {
 			t.Fatalf("want a refusal with the catalog unchanged, got %v at %q", err, cat.location)
+		}
+	})
+
+	t.Run("another run's fresh record is left alone but refuses", func(t *testing.T) {
+		shared := newMemStore()
+		clock := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+		a := newDropJournal(shared, "s3://new/", "http://catalog.invalid", &strings.Builder{})
+		b := newDropJournal(shared, "s3://new/", "http://catalog.invalid", &strings.Builder{})
+		a.now, b.now = func() time.Time { return clock }, func() time.Time { return clock }
+		// Run A has recorded its swap and not yet made it.
+		before, err := listMetadataFiles(ctx, guardStore(), metadataDir(guardOld))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.putRace(ctx, raceRecord{Namespace: id.Namespace, Name: id.Name, OldMetadataLocation: guardOld, NewMetadataLocation: guardNew, Before: before, RecordedAt: clock}); err != nil {
+			t.Fatal(err)
+		}
+		// B refuses (it cannot tell A from a killed run) but leaves the record.
+		if err := b.checkRaces(ctx, guardStore()); !errors.Is(err, errUnresolvedRaces) {
+			t.Fatalf("run B: want a refusal on A's unchecked record, got %v", err)
+		}
+		if got := raceRecords(t, a); len(got) != 1 {
+			t.Fatalf("run B removed run A's record: %v", got)
+		}
+		// Once old, it belongs to no running swap and is checked.
+		b.now = func() time.Time { return clock.Add(recentRecord + time.Minute) }
+		if err := b.checkRaces(ctx, guardStore()); err != nil {
+			t.Fatal(err)
+		}
+		if got := raceRecords(t, a); len(got) != 0 {
+			t.Errorf("an old clean record was kept: %v", got)
+		}
+	})
+
+	t.Run("a swap refused for drift leaves no record", func(t *testing.T) {
+		store := guardStore()
+		j := guardJournal(t)
+		const commit = "s3://old/wh/db/orders/metadata/00002-d.metadata.json"
+		cat := &racingCatalog{location: guardOld, during: func() {
+			store.objects[commit] = []byte(`{}`)
+		}}
+		cat.swapErr = errors.New("drift")
+		cat.afterFail = commit // the writer's commit is current
+		err := swapGuarded(ctx, cat, store, j, id, guardOld, guardNew)
+		if err == nil || err.Error() != "drift" {
+			t.Fatalf("want the catalog's error alone, got %v", err)
+		}
+		if got := raceRecords(t, j); len(got) != 0 {
+			t.Errorf("a refused swap left a record: %v", got)
 		}
 	})
 
