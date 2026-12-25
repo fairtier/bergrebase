@@ -206,6 +206,8 @@ func (p PyIceberg) OpenWriter(t *testing.T, s *Stack, ns, table string, lo, hi i
 	cmd := exec.CommandContext(t.Context(), p.python, "-I", p.script)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
+	// Bounds Wait if a child of the writer keeps stderr open after a kill.
+	cmd.WaitDelay = 10 * time.Second
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		t.Fatalf("stdin: %v", err)
@@ -217,12 +219,19 @@ func (p PyIceberg) OpenWriter(t *testing.T, s *Stack, ns, table string, lo, hi i
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start writer: %v", err)
 	}
+	// stderr is written by os/exec's copy goroutine until Wait returns, so a
+	// failure stops the writer and waits for it before reading stderr.
+	stop := func() string {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		return stderr.String()
+	}
 	if _, err := stdin.Write(p.request(t, s, ns, "late_append", map[string]any{"table": table, "lo": lo, "hi": hi})); err != nil {
-		t.Fatalf("send request: %v", err)
+		t.Fatalf("send request: %v\n%s", err, stop())
 	}
 	out := bufio.NewReader(stdout)
 	if line, err := out.ReadString('\n'); err != nil || line != "opened\n" {
-		t.Fatalf("writer did not open the table: %q, %v\n%s", line, err, stderr.String())
+		t.Fatalf("writer did not open the table: %q, %v\n%s", line, err, stop())
 	}
 	return func() error {
 		if _, err := io.WriteString(stdin, "go\n"); err != nil {

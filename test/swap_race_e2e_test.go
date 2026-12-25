@@ -3,7 +3,6 @@ package test
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -69,37 +68,35 @@ func TestMigrate_E2E_CommitDuringTheSwapIsReported(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var (
-		once      sync.Once
-		commitErr = errors.New("bergrb sent no register")
-	)
+	// The handler hands the commit's outcome to the test through a channel,
+	// which also orders the handler's write before the test's read.
+	var once sync.Once
+	committed := make(chan error, 1)
 	commitBody := `{"requirements":[],"updates":[{"action":"set-properties","updates":{"written-by":"concurrent-writer"}}]}`
+	writeCommit := func(r *http.Request) error {
+		// /v1/<prefix>/namespaces/default/register → .../tables/<name>
+		commitURL := *target
+		commitURL.Path = target.Path + strings.TrimSuffix(r.URL.Path, "register") + "tables/" + tableName
+		req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, commitURL.String(), strings.NewReader(commitBody))
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return err
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode >= 300 {
+			return fmt.Errorf("commit: %d %s", resp.StatusCode, body)
+		}
+		return nil
+	}
 	proxy := httputil.NewSingleHostReverseProxy(target)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/register") {
-			once.Do(func() {
-				// /v1/<prefix>/namespaces/default/register → .../tables/<name>
-				commitURL := *target
-				commitURL.Path = target.Path + strings.TrimSuffix(r.URL.Path, "register") + "tables/" + tableName
-				req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, commitURL.String(), strings.NewReader(commitBody))
-				if err != nil {
-					commitErr = err
-					return
-				}
-				req.Header.Set("Content-Type", "application/json")
-				resp, err := http.DefaultClient.Do(req)
-				if err != nil {
-					commitErr = err
-					return
-				}
-				body, _ := io.ReadAll(resp.Body)
-				_ = resp.Body.Close()
-				if resp.StatusCode >= 300 {
-					commitErr = fmt.Errorf("commit: %d %s", resp.StatusCode, body)
-					return
-				}
-				commitErr = nil
-			})
+			once.Do(func() { committed <- writeCommit(r) })
 		}
 		proxy.ServeHTTP(w, r)
 	}))
@@ -130,8 +127,13 @@ func TestMigrate_E2E_CommitDuringTheSwapIsReported(t *testing.T) {
 	cmd.Stdout = out
 	cmd.Stderr = out
 	runErr := cmd.Run()
-	if commitErr != nil {
-		t.Fatalf("the writer did not commit: %v\n%s", commitErr, log.String())
+	select {
+	case err := <-committed:
+		if err != nil {
+			t.Fatalf("the writer did not commit: %v\n%s", err, log.String())
+		}
+	default:
+		t.Fatalf("the writer did not commit: bergrb sent no register\n%s", log.String())
 	}
 
 	after, err := store.ListObjects(ctx, metadataDir)
