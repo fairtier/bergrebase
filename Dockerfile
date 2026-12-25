@@ -3,22 +3,20 @@
 ############################
 # Written literally in the builder FROM below, not held in an ARG: Dependabot's
 # docker ecosystem cannot bump a version interpolated from a build argument,
-# and with the literal tag it proposes the newest Go release, which can cross
-# a minor (1.26 to 1.27); then the README's and CLAUDE.md's "Go 1.26" move too.
-# Go 1.26.12: at or past 1.26.11, the first 1.26 patch release with the
-# net/http fix for GO-2026-6859 (MaxBytesReader header race). Keep it equal to
-# `toolchain go1.26.12` in go.mod: Dependabot's gomod ecosystem does not bump
-# `go`/`toolchain` on its own, so finish a Dependabot bump of this FROM by raising the
-# toolchain line in the same PR (CI resolves its toolchain from go.mod, so
-# until then it tests on the older release). The `go 1.26.3` directive stays
-# the minimum language version.
+# and with the literal tag it proposes the newest Go release.
+# Keep it equal to `toolchain` in go.mod: Dependabot's gomod ecosystem does
+# not bump `go`/`toolchain` on its own, so finish a Dependabot bump of this
+# FROM by raising the toolchain line in the same PR (CI resolves its toolchain
+# from go.mod; its Lint job fails until the two match). The `go 1.27.0`
+# directive stays the minimum language version. When a bump crosses a minor,
+# the "Go 1.27" in README.md and CLAUDE.md moves too.
 
 ############################
 # STEP 1 build the binary
 ############################
 # Runs on the build platform: CGO is off, so Go cross-compiles for the target
 # and no emulation is needed.
-FROM --platform=$BUILDPLATFORM golang:1.26.12-trixie AS builder
+FROM --platform=$BUILDPLATFORM golang:1.27.5-trixie AS builder
 
 LABEL org.opencontainers.image.title="bergrebase"
 LABEL org.opencontainers.image.source="https://github.com/fairtier/bergrebase"

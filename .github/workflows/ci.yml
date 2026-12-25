@@ -12,6 +12,19 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # Dependabot bumps the golang FROM in the Dockerfile and never go.mod's
+      # toolchain line, which is what CI builds and tests with. This turns its
+      # PR red until the two move together.
+      - name: Dockerfile Go matches go.mod toolchain
+        run: |
+          tag=$(sed -nE 's/^FROM .*golang:([0-9.]+)-.*/\1/p' Dockerfile)
+          want=$(sed -nE 's/^toolchain go([0-9.]+)$/\1/p' go.mod)
+          echo "Dockerfile golang:$tag, go.mod toolchain go$want"
+          if [ -z "$tag" ] || [ "$tag" != "$want" ]; then
+            echo "::error file=Dockerfile::golang:$tag must equal go.mod's toolchain go$want; move them in one PR"
+            exit 1
+          fi
+
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
