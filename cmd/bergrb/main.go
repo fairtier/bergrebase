@@ -257,7 +257,9 @@ func run(ctx context.Context, cfg *config) error {
 // but a rerun would otherwise find nothing wrong, since the catalog no longer
 // lists the table, and exit 0.
 func migrate(ctx context.Context, cfg *config, cat catalog.Catalog, engine *rewrite.Engine, target rewrite.Storage, journal *dropJournal) error {
-	if err := journal.check(ctx, cat); err != nil {
+	// A race record means an earlier swap may have overwritten a commit; a
+	// rerun would find the table at the target and exit 0.
+	if err := errors.Join(journal.check(ctx, cat), journal.checkRaces(ctx)); err != nil {
 		return err
 	}
 
@@ -278,7 +280,7 @@ func migrate(ctx context.Context, cfg *config, cat catalog.Catalog, engine *rewr
 		nsCount++
 		var nsOK, nsFailed int
 		for _, id := range batch.tables {
-			if err := migrateOne(ctx, cat, engine, target, id, cfg); err != nil {
+			if err := migrateOne(ctx, cat, engine, target, journal, id, cfg); err != nil {
 				slog.Error("table migration failed", "table", qualifiedName(id), "err", err)
 				nsFailed++
 				if firstErr == nil {
@@ -326,7 +328,7 @@ func migrate(ctx context.Context, cfg *config, cat catalog.Catalog, engine *rewr
 	if cfg.dryRun {
 		return firstErr
 	}
-	return errors.Join(firstErr, checkComplete(ctx, cat, cfg, moved), journal.check(ctx, cat))
+	return errors.Join(firstErr, checkComplete(ctx, cat, cfg, moved), journal.check(ctx, cat), journal.checkRaces(ctx))
 }
 
 // warnViews names the views in batches' namespaces, which bergrb leaves at the
@@ -515,7 +517,7 @@ func namespaceLabel(ns catalog.Namespace) string {
 	return strings.Join(ns, ".")
 }
 
-func migrateOne(ctx context.Context, cat catalog.Catalog, engine *rewrite.Engine, target rewrite.Storage, id catalog.Identifier, cfg *config) error {
+func migrateOne(ctx context.Context, cat catalog.Catalog, engine *rewrite.Engine, target rewrite.Storage, journal *dropJournal, id catalog.Identifier, cfg *config) error {
 	tbl, err := cat.LoadTable(ctx, id)
 	if err != nil {
 		return fmt.Errorf("load table: %w", err)
@@ -561,7 +563,7 @@ func migrateOne(ctx context.Context, cat catalog.Catalog, engine *rewrite.Engine
 	if !ok {
 		return fmt.Errorf("swap catalog pointer: source storage %T cannot list objects, so a concurrent commit would go unnoticed; not swapped", engine.Source)
 	}
-	if err := swapGuarded(ctx, cat, src, id, tbl.MetadataLocation, res.NewMetadataLocation); err != nil {
+	if err := swapGuarded(ctx, cat, src, journal, id, tbl.MetadataLocation, res.NewMetadataLocation); err != nil {
 		return fmt.Errorf("swap catalog pointer: %w", err)
 	}
 

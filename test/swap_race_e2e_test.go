@@ -160,4 +160,18 @@ func TestMigrate_E2E_CommitDuringTheSwapIsReported(t *testing.T) {
 	if !strings.Contains(log.String(), "a writer wrote table metadata during the swap") || !strings.Contains(log.String(), commit) {
 		t.Errorf("bergrb's failure does not name the commit %s:\n%s", commit, log.String())
 	}
+
+	// A rerun finds the table at the target. It must still refuse: the
+	// commit's metadata is only in the source bucket.
+	log.Reset()
+	rerun := exec.CommandContext(ctx, bergrbBin, cmd.Args[1:]...)
+	rerun.Env = cmd.Env
+	rerun.Stdout = io.MultiWriter(&log, os.Stderr)
+	rerun.Stderr = io.MultiWriter(&log, os.Stderr)
+	if err := rerun.Run(); err == nil {
+		t.Fatalf("a rerun exited 0 with the overwritten commit unresolved:\n%s", log.String())
+	}
+	if !strings.Contains(log.String(), commit) {
+		t.Errorf("the rerun does not name the commit %s:\n%s", commit, log.String())
+	}
 }

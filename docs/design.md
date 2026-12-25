@@ -155,7 +155,10 @@ the old metadata location before the swap and after it. A metadata file
 that appeared in between fails the table, naming the file, with the
 catalog left at the new location: the file may be a commit the swap
 replaced or the remains of a failed one, and only the operator can say
-which. A listing that fails before the swap stops it. Not covered: a
+which. The finding is written under `<target-prefix>_bergrb/concurrent-commits/`
+and every run refuses until the operator deletes it: a rerun would
+otherwise find the table at the target, validate bergrb's own metadata and
+exit 0, and the commit would go with the source bucket. A listing that fails before the swap stops it. Not covered: a
 commit whose file was written before the first listing and that reached
 the catalog after the reload, and one that writes its metadata to another
 directory. `TestMigrate_E2E_CommitDuringTheSwapIsReported` commits through

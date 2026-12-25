@@ -8,6 +8,7 @@ import (
 
 	"github.com/fairtier/bergrebase/internal/catalog"
 	"github.com/fairtier/bergrebase/internal/rewrite"
+	"github.com/fairtier/bergrebase/internal/storage"
 )
 
 // racingCatalog holds one table. Its swap runs during() first, which is where
@@ -69,7 +70,7 @@ func TestSwapGuarded(t *testing.T) {
 	t.Run("quiet table swaps", func(t *testing.T) {
 		store := guardStore()
 		cat := &racingCatalog{location: guardOld}
-		if err := swapGuarded(ctx, cat, store, id, guardOld, guardNew); err != nil {
+		if err := swapGuarded(ctx, cat, store, nil, id, guardOld, guardNew); err != nil {
 			t.Fatalf("swapGuarded: %v", err)
 		}
 		if cat.location != guardNew {
@@ -83,7 +84,7 @@ func TestSwapGuarded(t *testing.T) {
 		cat := &racingCatalog{location: guardOld, during: func() {
 			store.objects[commit] = []byte(`{}`)
 		}}
-		err := swapGuarded(ctx, cat, store, id, guardOld, guardNew)
+		err := swapGuarded(ctx, cat, store, nil, id, guardOld, guardNew)
 		if !errors.Is(err, errConcurrentCommit) || !strings.Contains(err.Error(), commit) {
 			t.Fatalf("want errConcurrentCommit naming %s, got %v", commit, err)
 		}
@@ -94,7 +95,7 @@ func TestSwapGuarded(t *testing.T) {
 		cat := &racingCatalog{location: guardOld, during: func() {
 			store.objects["s3://old/wh/db/orders/metadata/m-new.avro"] = []byte(`x`)
 		}}
-		if err := swapGuarded(ctx, cat, store, id, guardOld, guardNew); err != nil {
+		if err := swapGuarded(ctx, cat, store, nil, id, guardOld, guardNew); err != nil {
 			t.Fatalf("swapGuarded: %v", err)
 		}
 	})
@@ -103,7 +104,7 @@ func TestSwapGuarded(t *testing.T) {
 		store := guardStore()
 		store.listErr = errors.New("AccessDenied")
 		cat := &racingCatalog{location: guardOld}
-		err := swapGuarded(ctx, cat, store, id, guardOld, guardNew)
+		err := swapGuarded(ctx, cat, store, nil, id, guardOld, guardNew)
 		if err == nil || !strings.Contains(err.Error(), "not swapped") {
 			t.Fatalf("want a refusal, got %v", err)
 		}
@@ -115,7 +116,7 @@ func TestSwapGuarded(t *testing.T) {
 	t.Run("a refused swap is passed on", func(t *testing.T) {
 		store := guardStore()
 		cat := &racingCatalog{location: guardOld, swapErr: errors.New("drift")}
-		if err := swapGuarded(ctx, cat, store, id, guardOld, guardNew); err == nil || err.Error() != "drift" {
+		if err := swapGuarded(ctx, cat, store, nil, id, guardOld, guardNew); err == nil || err.Error() != "drift" {
 			t.Fatalf("want the catalog's error, got %v", err)
 		}
 	})
@@ -146,6 +147,31 @@ func TestMigrate_ConcurrentCommitFailsTheRun(t *testing.T) {
 	if !errors.Is(err, errConcurrentCommit) {
 		t.Fatalf("want errConcurrentCommit, got %v", err)
 	}
+	records, _ := store.ListObjects(ctx, cfg.targetPrefix+raceDir)
+	if len(records) != 1 {
+		t.Fatalf("want one race record, got %v", records)
+	}
+
+	// The rerun the review found: the table is at the target, so without the
+	// record it validates bergrb's own metadata and exits 0.
+	cat.during = nil
+	var out strings.Builder
+	journal = newDropJournal(store, cfg.targetPrefix, cfg.catalogURI, &out)
+	err = migrate(ctx, cfg, cat, engine, store, journal)
+	if !errors.Is(err, errUnresolvedRaces) {
+		t.Fatalf("rerun: want errUnresolvedRaces, got %v", err)
+	}
+	for _, want := range []string{"db.orders", commit, records[0]} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("rerun stdout lacks %q:\n%s", want, out.String())
+		}
+	}
+
+	// The operator decided and deleted the record: the run goes on.
+	_ = store.DeleteObject(ctx, records[0])
+	if err := migrate(ctx, cfg, cat, engine, store, journal); err != nil {
+		t.Fatalf("after the record is deleted: %v", err)
+	}
 }
 
 func TestMetadataDir(t *testing.T) {
@@ -155,6 +181,17 @@ func TestMetadataDir(t *testing.T) {
 	} {
 		if got := metadataDir(in); got != want {
 			t.Errorf("metadataDir(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// TestSchemeRulesAgree: storage parses exactly the schemes rewrite matches as
+// S3, so a path the mapping rewrites is one storage can read and write.
+func TestSchemeRulesAgree(t *testing.T) {
+	for _, scheme := range []string{"s3", "s3a", "s3n", "S3", "S3A", "s3N", "gs", "https", "file", "abfs", "s3x", ""} {
+		_, _, err := storage.ParseS3URI(scheme + "://b/k")
+		if got := err == nil; got != rewrite.IsS3Scheme(scheme) {
+			t.Errorf("scheme %q: storage parses it %v, rewrite.IsS3Scheme %v", scheme, got, rewrite.IsS3Scheme(scheme))
 		}
 	}
 }

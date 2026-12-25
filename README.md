@@ -263,13 +263,22 @@ What `bergrb` does about a writer that was not paused:
   stays in storage, next to the one it replaced, so `bergrb` lists that
   directory on the source before the swap and again after it. A metadata file
   that appeared in between fails the table and the run (exit 1), naming the
-  file; the catalog is left at the new location. If the file is a commit,
-  register the table at it and run `bergrb` again with writers paused. It may
-  also be what a failed commit left behind, which `bergrb` cannot tell apart.
+  file; the catalog is left at the new location. It may be a commit or what a
+  failed commit left behind, which `bergrb` cannot tell apart, so it writes a
+  record under `<target-prefix>_bergrb/concurrent-commits/` and every later
+  run, dry runs included, exits non-zero until you delete it. If the file is a
+  commit, register the table at it first (with overwrite, or drop without
+  purge and register), then delete the record and run `bergrb` again with
+  writers paused.
 - Not seen: a commit whose metadata file was written before the first listing
   but reached the catalog after the reload (one catalog request wide), and one
   that wrote its metadata somewhere else (a commit that also changes
   `write.metadata.path`).
+- A writer that opened the table before the swap and commits after it is
+  accepted (bergrb keeps snapshot ids), and its snapshot points at the source.
+  Validation catches it when it lands before the post-swap reload; after that,
+  only the next run's validation of the table does. See the late-writes table
+  in [`docs/migration-recipes.md`](./docs/migration-recipes.md).
 
 ## Implemented in v1.0
 
