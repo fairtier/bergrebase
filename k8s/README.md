@@ -61,5 +61,20 @@ carries on; a record younger than ten minutes is left in place, in case
 another run is about to drop that table. Rerun with the same target prefix
 until no record is left: records are kept under it.
 
-The target credentials therefore need to list and delete objects under
-`_bergrb/` as well as read and write.
+## Credentials
+
+The `bergrebase-creds` Secret carries two pairs of S3 keys, and each needs
+more than reading and writing:
+
+- **Source: read and list.** Around each catalog swap `bergrb` lists the
+  table's metadata directory in the source bucket, to notice a writer that
+  committed during the swap (see "Concurrent writers" in the
+  [README](../README.md#concurrent-writers-must-be-paused)). Without list
+  rights on the source bucket (`s3:ListBucket` on AWS) the listing fails and
+  `bergrb` does not swap: every table fails with its catalog entry
+  unchanged. Keys that worked with 1.3.0 may lack this; 1.4.0 is the first
+  release that lists the source.
+- **Target: read, write, list and delete.** `bergrb` keeps its records under
+  `<target-prefix>_bergrb/` (`dropped-tables/`, above, and
+  `concurrent-commits/`, for the swap check), lists them at the start of every
+  run and deletes them once resolved.
