@@ -41,10 +41,9 @@ jobs:
           # newer gofumpt flagged cmd/bergrb/main.go untouched since August,
           # and CI went red with nothing having been committed to it.
           #
-          # It is also a hard floor, not a preference: golangci-lint refuses to
-          # run when the Go it was built with is below the module's `go`
-          # directive, and reports that refusal as "0 issues" — a false green,
-          # which is the worse failure. Bump this with go.mod.
+          # It is also a hard floor, not a preference: a golangci-lint built
+          # with a Go below the module's `go` directive refuses to load the
+          # config and the job fails. Bump this with go.mod's Go minor.
           version: v2.15.0
           args: --timeout=5m
 
