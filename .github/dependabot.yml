@@ -51,3 +51,20 @@ updates:
       docker-minor-patch:
         applies-to: version-updates
         update-types: [minor, patch]
+
+  # The pyiceberg writer the real-writer e2e tests drive
+  # (test/harness/requirements-pyiceberg.txt). Its pins follow what the
+  # workspace stack locks (iceberg-maintenance and dlt-worker), so a bump here
+  # is a prompt to check that the stack runs that version, not a routine merge.
+  - package-ecosystem: pip
+    directory: "/test/harness"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 10
+    cooldown:
+      default-days: 7
+      semver-major-days: 14
+    groups:
+      pip-minor-patch:
+        applies-to: version-updates
+        update-types: [minor, patch]

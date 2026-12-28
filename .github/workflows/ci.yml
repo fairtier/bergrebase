@@ -44,7 +44,7 @@ jobs:
           # It is also a hard floor, not a preference: a golangci-lint built
           # with a Go below the module's `go` directive refuses to load the
           # config and the job fails. Bump this with go.mod's Go minor.
-          version: v2.15.0
+          version: v2.16.0
           args: --timeout=5m
 
   # The shipped Jobs (k8s/) name an image tag, which can only move after the
