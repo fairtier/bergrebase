@@ -1,5 +1,8 @@
-# The pyiceberg writer the real-writer e2e tests drive. Pinned to the versions
-# the FairTier workspace stack locks, so the tests write what production writes.
+# The pyiceberg writer the real-writer e2e tests drive, pinned to what
+# dlt-worker's uv.lock resolves: it writes the tables a workspace ingests, so the
+# tests write what production writes. iceberg-maintenance, which rewrites them
+# when it compacts, locks pyiceberg and pyarrow at the same versions. When the
+# two locks disagree on a version, follow dlt-worker's and bump the other.
 pyiceberg[pyarrow]==0.12.0
 pyarrow==26.0.1
-pyiceberg-core==0.10.1
+pyiceberg-core==0.11.0
